@@ -1,6 +1,6 @@
 # WinHyperX — HyperX Cloud Alpha Wireless Windows 11 管理控制台
 
-仿 WinRazer / 雷云 4 风格开发的 **单文件原生桌面应用**，采用 HyperX 红主题，418px 固定宽度深色卡片 UI，无任何常驻 Chromium 或外部运行时依赖。支持真机 HID 读写、10 段 Equalizer APO 均衡器、任务栏托盘与 Windows 11 低电量 Toast 提醒。
+仿 WinRazer / 雷云 4 风格开发的 **单文件原生桌面应用**，采用 HyperX 红主题，418px 固定宽度深色卡片 UI，无任何常驻 Chromium 或外部运行时依赖。支持真机 HID 读写、与 NGENUITY 共用同一 DTS APO4 驱动真源的 **DTS Headphone:X 空间音效开关 + 10 段均衡器**、任务栏托盘与 Windows 11 低电量 Toast 提醒。
 
 ![WinHyperX 运行原理图](docs/architecture.svg)
 
@@ -10,7 +10,7 @@
 |------|------|
 | 概述 | 官网提取的透明耳机主图、型号、电量百分比、雷云同款电量 SVG 与充电动画、按 300h@50% 粗估续航、连接/充电/自动关机/语音提示四宫格 |
 | 电源与音频 | 自动关机定时器 `关闭 / 10 / 20 / 30 分钟`、侧音开关（含等级 2）、语音提示开关 |
-| 均衡器 | 启用开关、5 个预设（平直 / 低音增强 / 人声清晰 / 竞技定位 / Harman 校正）、SVG 实时频响曲线、10 段 ±12 dB 滑块、Preamp 滑块、Equalizer APO 首次引导与 DTS APO 冲突提示 |
+| 均衡器 | **DTS Headphone:X 空间音效开关**、10 段均衡器开关、5 个预设（平直 / 低音增强 / 人声清晰 / 竞技定位 / Harman 校正）、SVG 实时频响曲线、10 段 ±12 dB 整数滑块、DTS APO4 驱动状态与一次性权限检查；与 NGENUITY 双向同步 |
 | 设置 | 低电量提醒百分比拖动条（0% 关闭，松开即保存）、开机启动、后台仅托盘运行、协议与配置路径说明 |
 
 - **首次运行保护**：首次启动只反向读取硬件当前定时器与语音提示，**绝不覆盖**用户已有耳机设置；仅当用户通过本应用显式写入过耳机设置（`headset_initialized = true`）后，启动与重连才自动恢复已保存设置。重连恢复延迟 2 秒等待固件初始化完成。
@@ -43,14 +43,14 @@ Win32 原生窗口 (WinHyperXDesktopApp, WebView2 按需创建/隐藏即释放)
    ▼
 Axum server ──► HyperXController ──► RealTransport ──► hid.dll (03F0:098D / 0xFF43:0202)
    │                  │                    └─ MockTransport (--simulate)
-   ├── eq.rs ─────────┼──► %APPDATA%\HyperXAlpha\eq.txt ──► Equalizer APO
+   ├── eq.rs ─────────┼──► HKLM\SOFTWARE\DTS\APO\{endpoint_guid} ──► DtsHPXV2Apo4Service
    ├── tray.rs ───────┼──► 托盘菜单 / 双击打开 / 双击左键判定 / Win11 Toast
    └── monitor + battery-alert 线程
 ```
 
 - `hyperx-core/` — 协议常量、SetupAPI + hid.dll 传输、超时保护、模拟传输、控制器与配置持久化；`cargo run -p hyperx-core -- enumerate|diag|verify|sidetone|poll` 可做真机诊断。
 - `api-types/` — 前后端共享 serde DTO。
-- `server/` — Axum REST、编译期内嵌 `ui/dist`、原生窗口、托盘/Toast、Equalizer APO 集成、HKCU 开机启动；`build.rs` 写入 HyperX ICO 并显式链接 `resource.o`。
+- `server/` — Axum REST、编译期内嵌 `ui/dist`、原生窗口、托盘/Toast、DTS APO4 直连（EQ 与 DTS Headphone:X）、HKCU 开机启动；`build.rs` 写入 HyperX ICO 并显式链接 `resource.o`。
 - `ui/` — Leptos 400px 深色红色主题前端与官方透明耳机图、电量 SVG；`ui/dist` 为 trunk 构建产物。
 - `docs/official/` — 从 HyperX 官网提取的产品主图与官方 SVG 标志。
 - `dist-single/WinHyperX.exe` — 最终单文件应用（UPX `-9 --compress-resources=0`，约 1.2 MB，保留 ICO）。
@@ -82,23 +82,25 @@ WinHyperX.exe --simulate           # 模拟耳机（无需硬件，可测低电�
 WinHyperX.exe --tray-only          # 仅后台托盘，不启动 WebView2
 WinHyperX.exe --no-tray            # 不建托盘（REST 调试）
 WinHyperX.exe --port 8742          # 自定义本地端口
-WinHyperX.exe --configure-apo      # 提权子命令：写入 Equalizer APO 顶层 Include 引导
+WinHyperX.exe --grant-dts-acl      # 提权子命令：为当前用户补充 DTS APO 键写权限
 ```
 
 点窗口 `X` 隐藏到托盘并释放 WebView2；托盘双击或右键「主界面」恢复窗口；右键「退出」结束进程。端口默认 `8741`，仅绑定 `127.0.0.1`；重复启动会唤醒已有窗口。
 
-## Equalizer APO 集成
+## DTS APO4 直连（EQ 与 DTS Headphone:X）
 
-EQ 由 Windows APO 驱动实现，不属于 HID 协议。首次配置写 `C:\Program Files\EqualizerAPO\config\config.txt` 的 `Device:` + `Include:` 引导（需管理员，仅一次，`ShellExecuteW("runas")` + `SW_HIDE`，不弹命令行窗口）；此后调节只写 `%APPDATA%\HyperXAlpha\eq.txt`，即时生效、无需提权。
+NGENUITY 的 10 段 EQ 与 DTS Headphone:X 空间音效均由 `DtsHPXV2Apo4Service` 的 APO4 驱动实现，**不走 Equalizer APO**（HyperX 官方支持文档将 Equalizer APO / Peace EQ 列为冲突软件）。WinHyperX 直接读写 NGENUITY 使用的同一参数真源，因此与 NGENUITY 双向同步、调节即时生效：
 
-```text
-Preamp: -6.0 dB
-Filter 1: ON PK Fc 31 Hz Gain 6.0 dB Q 1.41
-...
-Filter 10: ON PK Fc 16000 Hz Gain 0.0 dB Q 1.41
-```
+1. 按 MMDevices 渲染端点友好名 `HyperX Cloud Alpha Wireless` 定位端点 GUID，打开 `HKLM\SOFTWARE\DTS\APO\{endpoint_guid}`（真机为 `{A7034E89-6D68-466E-B47A-2963DC025416}`）。
+2. 读 `DtsApoCurrOpMode` 取得当前运行模式（如 `APO4-Game1`），定位 `ApoOpMode:<mode>/APO4-Headphone` 二进制参数块。
+3. 参数块格式：`[u32 名称字节数][u32 flag=1][u32 值字节数][UTF-16LE 名称][u8 kind=6][ASCII 值]`。
+   - `SFX:Eagle-GEQ Enable` = `0/1`：10 段均衡器开关
+   - `SFX:Eagle-GEQ Band0..9 Gain` = `-12..12`：10 段整数 dB 增益
+   - `SFX:Eagle-TBHDX Enable` = `0/1`：DTS Headphone:X 空间音效开关
+   - `DtsApoGlobal` / `APO4-Process Enable` = `0/1`：APO 总开关；写入后短暂 `0→1` 触发 APO 重载（与 NGENUITY 的 Turn APO Off/On 一致）
+4. 启动时只反向读取真源同步界面，不覆盖用户已有设置；权限不足时点击「授权音频控制（仅一次）」通过 `ShellExecuteW("runas")` + `SW_HIDE` 静默提权补写 ACL，不弹命令行窗口。
 
-> 官方 HyperX NGENUITY 的 DTS Headphone:X APO 与 Equalizer APO 可能冲突，同一输出设备建议只启用其中一个。
+> 请勿再安装 Equalizer APO / Peace EQ 等第三方系统 APO，避免与 DTS APO4 冲突。
 
 ## REST API
 
@@ -107,15 +109,15 @@ Filter 10: ON PK Fc 16000 Hz Gain 0.0 dB Q 1.41
 | GET | `/api/status` | 耳机缓存快照（电量/连接/充电/定时器/侧音/语音提示/型号） |
 | GET/PUT | `/api/settings` | 开机启动、后台启动、低电量阈值 |
 | POST | `/api/headset` | 写入 `{sleep_timer?, sidetone?, voice_prompts?}` 并回读校验 |
-| GET/PUT | `/api/eq` | 10 段均衡器与 APO 状态 |
-| POST | `/api/eq/configure` | 首次引导 Equalizer APO（权限不足时请求 UAC 一次） |
+| GET/PUT | `/api/eq` | 读取/写入 DTS APO4 的 10 段 EQ 与 DTS Headphone:X 开关 |
+| POST | `/api/eq/configure` | 检查并补充 DTS APO 键写权限（权限不足时请求 UAC 一次） |
 | POST | `/api/refresh` | 立即刷新耳机状态 |
 | POST | `/api/sim/battery` | 仅模拟模式：设置 `{battery_raw, charging, connected}` 用于验证低电量提醒 |
 
 ## 存储路径
 
 - 配置：`%APPDATA%\HyperXAlpha\config.json`
-- EQ：`%APPDATA%\HyperXAlpha\eq.txt`
+- EQ / DTS：`HKLM\SOFTWARE\DTS\APO\{endpoint_guid}`（与 NGENUITY 共用）
 - 日志：`%APPDATA%\HyperXAlpha\winhyperx.log`
 - WebView2 用户数据：`%APPDATA%\HyperXAlpha\WebView2`
 - 开机启动：`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\WinHyperX`（值 `"<exe>" --tray-only`）

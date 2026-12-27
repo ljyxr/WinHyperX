@@ -41,10 +41,14 @@ pub struct EqDto {                                                  // EQ 结构
     pub preamp_db: f32,                                             // 预放大 dB
     pub gains_db: Vec<f32>,                                         // 10 段增益 dB
     pub preset: String,                                             // 预设名称
-    #[serde(default)]                                               // 只读状态：PUT 请求可省略
-    pub apo_installed: bool,                                        // 是否检测到 Equalizer APO
-    #[serde(default)]                                               // 只读状态：PUT 请求可省略
-    pub apo_configured: bool,                                       // 是否已写入 Include 引导
+    #[serde(default)]                                               // DTS Headphone:X 空间音效开关（与 NGENUITY 同步）
+    pub dts_enabled: bool,                                          // SFX:Eagle-TBHDX Enable
+    #[serde(default)]                                               // 只读：是否检测到 DTS APO4 驱动
+    pub dts_available: bool,                                        // DTS APO 是否存在
+    #[serde(default)]                                               // 只读：是否已授权写入 DTS APO 注册表键
+    pub dts_authorized: bool,                                       // 免 UAC 写权限状态
+    #[serde(default)]                                               // 只读：当前 DTS 运行模式
+    pub operating_mode: String,                                     // 如 APO4-Game1
 }                                                                   // 结构体结束
 
 /// 统一 API 包装（成功返回 data，失败返回 error 文案）。                    // 前端统一处理

@@ -1,134 +1,412 @@
 // SPDX-License-Identifier: GPL-2.0-or-later                      // 开源许可证声明
-// Equalizer APO 集成：首次配置写顶层 config.txt（需管理员），后续 EQ 调节仅写用户目录 eq.txt。 // 避免每次调节弹 UAC 或命令行窗口
+// DTS APO4 直连：与 HyperX NGENUITY 共用同一套注册表参数真源。              // 不再写 Equalizer APO（官方列为冲突软件）
+// 真机链路：DtsHPXV2Apo4Service + HKLM\SOFTWARE\DTS\APO\{endpoint_guid}。    // EQ 与 DTS Headphone:X 参数均在此处实时生效
 
-use hyperx_core::config::{Config, EQ_FREQS};                     // 引入 EQ 频率表与配置路径
-#[cfg(test)]                                                        // 仅测试用常量
-use hyperx_core::config::{EQ_BANDS, EQ_MAX_GAIN};                   // 引入频段数与增益上限
+use hyperx_core::config::{EQ_BANDS, EQ_FREQS};                     // 10 段频段数与展示频率表
+use windows::core::PCWSTR;                                          // Win32 宽字符指针
+use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree, WIN32_ERROR}; // 句柄与错误码
+use windows::Win32::Security::{                                     // 安全描述符与令牌
+    DACL_SECURITY_INFORMATION, GetTokenInformation, NO_INHERITANCE, TokenUser, TOKEN_QUERY, TOKEN_USER,
+};
+use windows::Win32::Security::Authorization::{                      // ACL 编辑接口
+    SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE,
+    SE_REGISTRY_KEY, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
+};
+use windows::Win32::System::Registry::{                             // 注册表读写与枚举
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_BINARY,
+};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}; // 当前进程令牌
 
-/// Equalizer APO 顶层配置路径。                                       // 位于 Program Files，通常需管理员写入
-const APO_CONFIG: &str = r"C:\Program Files\EqualizerAPO\config\config.txt"; // 官方默认安装路径
+/// 音频端点友好名称属性键（Windows Core Audio 标准属性）。                 // 用于按型号定位端点 GUID
+const PKEY_DEVICE_FRIENDLY_NAME: &str = "{b3f8fa53-0004-438e-9003-51a46e139bfc},6"; // 设备显示名
+/// 目标耳机名称（与真机 MMDevices 中的友好名称完全一致）。                  // 避免误改其他 DTS 设备
+const HEADSET_NAME: &str = "HyperX Cloud Alpha Wireless";           // 耳机型号名
+/// MMDevices 渲染端点根键。                                              // 枚举所有输出端点
+const MMDEVICES_RENDER: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render"; // 输出设备根
+/// DTS APO4 全局参数根键。                                              // 每个端点 GUID 对应一个子键
+const DTS_APO_ROOT: &str = r"SOFTWARE\DTS\APO";                      // DTS 参数根
 
-/// 检测 Equalizer APO 是否已安装。                                     // 以顶层 config.txt 存在为准
-pub fn apo_installed() -> bool {                                     // 检测函数
-    std::path::Path::new(APO_CONFIG).is_file()                       // 文件存在即视为已安装
-}                                                                   // apo_installed 结束
+/// DTS 参数块中的单条「名称=值」记录。                                     // 真机所有条目均为 kind=6（ASCII 字符串）
+#[derive(Clone, Debug, PartialEq)]
+struct Entry {                                                      // 参数条目
+    name: String,                                                   // 参数名（UTF-16LE 存储）
+    flag: u32,                                                      // 真机恒为 1（启用标记）
+    kind: u8,                                                       // 真机恒为 6（字符串型）
+    value: String,                                                  // 参数值（ASCII 字符串）
+}                                                                   // 结构体结束
 
-/// 检测顶层配置是否已包含 WinHyperX 的 Include 引导。                    // 已配置后调节 EQ 完全无需提权
-pub fn apo_configured() -> bool {                                    // 检测函数
-    std::fs::read_to_string(APO_CONFIG)                             // 读取顶层配置
-        .map(|s| s.contains("WinHyperX") && s.contains("eq.txt"))   // 包含标记与 Include 行
-        .unwrap_or(false)                                           // 读取失败视为未配置
-}                                                                   // apo_configured 结束
+/// 对外暴露的 DTS 音频状态（供 /api/eq 返回）。                              // 全部来自真机注册表实时读取
+#[derive(Clone, Debug)]
+pub struct DtsState {                                               // 状态结构
+    pub available: bool,                                            // 找到耳机对应的 DTS APO 键
+    pub authorized: bool,                                           // 当前进程是否具有写权限
+    pub apo_enabled: bool,                                          // APO4-Process Enable（总开关）
+    pub dts_enabled: bool,                                          // SFX:Eagle-TBHDX Enable（空间音效）
+    pub eq_enabled: bool,                                           // SFX:Eagle-GEQ Enable（均衡器）
+    pub gains_db: Vec<f32>,                                         // 10 段 GEQ 增益（整数 dB）
+    pub operating_mode: String,                                     // 当前 DTS 运行模式
+    pub endpoint_guid: String,                                      // 匹配到的音频端点 GUID
+}                                                                   // 结构体结束
 
-/// 生成用户级 eq.txt 内容。                                            // 启用时输出 Preamp + 10 段 PK 滤波，关闭时输出空配置
-pub fn render_eq_txt(config: &Config) -> String {                    // 渲染函数
-    let mut out = String::from("# Generated by WinHyperX (Equalizer APO user config)\n"); // 文件头注释
-    if !config.eq.enabled {                                         // EQ 关闭
-        out.push_str("# Equalizer disabled by user\n");             // 说明注释
-        return out;                                                 // 直接返回
-    }                                                               // 判断结束
-    let gains = config.eq.normalized_gains();                       // 归一化并限幅 10 段增益
-    out.push_str(&format!("Preamp: {:.1} dB\n", config.eq.preamp_db.clamp(-30.0, 0.0))); // 预放大防削波
-    for (i, (&freq, &gain)) in EQ_FREQS.iter().zip(gains.iter()).enumerate() { // 逐段输出 PK 滤波
-        out.push_str(&format!("Filter {}: ON PK Fc {} Hz Gain {:.1} dB Q 1.41\n", i + 1, freq, gain)); // 滤波行
+impl Default for DtsState {                                         // 默认状态（无 DTS APO 环境）
+    fn default() -> Self {                                          // 构造
+        Self {                                                      // 字段
+            available: false,                                       // 未找到
+            authorized: false,                                      // 未授权
+            apo_enabled: false,                                     // 未启用
+            dts_enabled: false,                                     // 未启用
+            eq_enabled: false,                                      // 未启用
+            gains_db: vec![0.0; EQ_BANDS],                          // 平直
+            operating_mode: String::new(),                          // 空模式
+            endpoint_guid: String::new(),                           // 空 GUID
+        }                                                           // 返回
+    }                                                               // 构造结束
+}                                                                   // impl 结束
+
+/// 一次 DTS 音频写入（仅修改传入的 Some 字段）。                              // 便于开关与滑块独立提交
+#[derive(Clone, Debug, Default)]
+pub struct DtsPatch {                                               // 补丁结构
+    pub dts_enabled: Option<bool>,                                  // DTS Headphone:X 开关
+    pub eq_enabled: Option<bool>,                                   // 均衡器开关
+    pub gains_db: Option<Vec<f32>>,                                 // 10 段增益
+}                                                                   // 结构体结束
+
+/// 把 UTF-8 字符串转为 NUL 结尾的 UTF-16 向量（供 Win32 API 使用）。           // 宽字符参数统一入口
+fn wide(s: &str) -> Vec<u16> {                                      // 转换函数
+    s.encode_utf16().chain(std::iter::once(0)).collect()            // 追加结尾 NUL
+}                                                                   // wide 结束
+
+/// 打开 64 位视图下的注册表键（只读或读写）。                                 // KEY_WOW64_64KEY 防止 32 位视图重定向
+fn open_key(path: &str, access: u32) -> Option<HKEY> {              // 打开函数
+    let name = wide(path);                                          // 路径转宽字符
+    let mut key = HKEY::default();                                  // 接收句柄
+    let flags = windows::Win32::System::Registry::REG_SAM_FLAGS(access | 0x100); // 附加 KEY_WOW64_64KEY
+    let rc: WIN32_ERROR = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(name.as_ptr()), None, flags, &mut key) }; // 调用
+    if rc.0 == 0 { Some(key) } else { None }                        // 成功返回句柄
+}                                                                   // open_key 结束
+
+/// 读取 REG_SZ 值。                                                       // 用于设备友好名称与运行模式
+fn read_string(key: HKEY, name: &str) -> Option<String> {           // 读取函数
+    let value_name = wide(name);                                    // 值名转宽字符
+    let mut len = 0u32;                                             // 接收字节长度
+    let rc = unsafe { RegQueryValueExW(key, PCWSTR(value_name.as_ptr()), None, None, None, Some(&mut len)) }; // 先查长度
+    if rc.0 != 0 || len == 0 { return None; }                       // 失败或空值
+    let mut buf = vec![0u8; len as usize];                          // 分配缓冲
+    let rc = unsafe { RegQueryValueExW(key, PCWSTR(value_name.as_ptr()), None, None, Some(buf.as_mut_ptr()), Some(&mut len)) }; // 读取内容
+    if rc.0 != 0 { return None; }                                   // 读取失败
+    let units = (len / 2) as usize;                                 // UTF-16 码元数
+    let s = String::from_utf16_lossy(&buf[..units * 2].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<u16>>()); // 转字符串
+    Some(s.trim_end_matches('\0').to_string())                      // 去掉结尾 NUL
+}                                                                   // read_string 结束
+
+/// 读取 REG_BINARY 值。                                                   // 用于 DTS 参数块
+fn read_binary(key: HKEY, name: &str) -> Option<Vec<u8>> {          // 读取函数
+    let value_name = wide(name);                                    // 值名转宽字符
+    let mut len = 0u32;                                             // 接收字节长度
+    let rc = unsafe { RegQueryValueExW(key, PCWSTR(value_name.as_ptr()), None, None, None, Some(&mut len)) }; // 先查长度
+    if rc.0 != 0 || len == 0 { return None; }                       // 失败或空值
+    let mut buf = vec![0u8; len as usize];                          // 分配缓冲
+    let rc = unsafe { RegQueryValueExW(key, PCWSTR(value_name.as_ptr()), None, None, Some(buf.as_mut_ptr()), Some(&mut len)) }; // 读取内容
+    if rc.0 != 0 { return None; }                                   // 读取失败
+    buf.truncate(len as usize);                                     // 截断到实际长度
+    Some(buf)                                                       // 返回
+}                                                                   // read_binary 结束
+
+/// 写入 REG_BINARY 值。                                                   // 写回 DTS 参数块
+fn write_binary(key: HKEY, name: &str, data: &[u8]) -> Result<(), String> { // 写入函数
+    let value_name = wide(name);                                    // 值名转宽字符
+    let rc = unsafe { RegSetValueExW(key, PCWSTR(value_name.as_ptr()), None, REG_BINARY, Some(data)) }; // 写二进制
+    if rc.0 == 0 { Ok(()) } else { Err(format!("RegSetValueExW({name}) 失败: {}", rc.0)) } // 结果
+}                                                                   // write_binary 结束
+
+/// 解析 DTS APO4 参数块。                                                  // 格式：[u32 名称字节数][u32 flag][u32 值字节数][UTF-16LE 名称][u8 kind][ASCII 值]
+fn parse_block(data: &[u8]) -> Vec<Entry> {                         // 解析函数
+    let mut out = Vec::new();                                       // 结果列表
+    let mut off = 0usize;                                           // 当前偏移
+    while off + 12 <= data.len() {                                  // 至少有 12 字节头
+        let name_bytes = u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) as usize; // 名称字节数
+        let flag = u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap()); // 标记
+        let val_bytes = u32::from_le_bytes(data[off + 8..off + 12].try_into().unwrap()) as usize; // 值字节数
+        off += 12;                                                  // 跳过头
+        if name_bytes == 0 || name_bytes % 2 != 0 || name_bytes > 1024 || off + name_bytes + 1 + val_bytes > data.len() { // 合法性校验
+            break;                                                  // 格式异常则停止
+        }                                                           // 判断结束
+        let units: Vec<u16> = data[off..off + name_bytes].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect(); // 解码 UTF-16LE 名称
+        let name = String::from_utf16_lossy(&units);                // 参数名
+        off += name_bytes;                                          // 跳过名称
+        let kind = data[off];                                       // 类型标记（真机为 6）
+        off += 1;                                                   // 跳过类型
+        let value = String::from_utf8_lossy(&data[off..off + val_bytes]).into_owned(); // 参数值
+        off += val_bytes;                                           // 跳过值
+        out.push(Entry { name, flag, kind, value });                // 收录条目
     }                                                               // 循环结束
-    out                                                             // 返回文本
-}                                                                   // render_eq_txt 结束
+    out                                                             // 返回
+}                                                                   // parse_block 结束
 
-/// 保存 EQ 配置到用户目录 eq.txt（无需管理员权限，APO 即时生效）。           // 同时保存 config.json
-pub fn save_eq(config: &Config) -> Result<(), String> {              // 保存函数
-    let text = render_eq_txt(config);                               // 生成配置文本
-    std::fs::write(Config::eq_file(), text).map_err(|e| e.to_string())?; // 写用户级 eq.txt
-    config.save()                                                   // 同步持久化 config.json
-}                                                                   // save_eq 结束
+/// 序列化 DTS APO4 参数块（保持原条目顺序与类型）。                           // 与 parse_block 互为逆运算
+fn build_block(entries: &[Entry]) -> Vec<u8> {                      // 构造块
+    let mut out = Vec::new();                                       // 输出缓冲
+    for e in entries {                                              // 逐条编码
+        let name_u16: Vec<u16> = e.name.encode_utf16().collect();   // 名称转 UTF-16 码元
+        let name_bytes = (name_u16.len() * 2) as u32;               // 名称字节数
+        let val = e.value.as_bytes();                               // 值字节
+        out.extend_from_slice(&name_bytes.to_le_bytes());           // 写名称长度
+        out.extend_from_slice(&e.flag.to_le_bytes());               // 写 flag
+        out.extend_from_slice(&(val.len() as u32).to_le_bytes());   // 写值长度
+        for u in name_u16 { out.extend_from_slice(&u.to_le_bytes()); } // 写 UTF-16LE 名称
+        out.push(e.kind);                                           // 写类型标记
+        out.extend_from_slice(val);                                 // 写值
+    }                                                               // 循环结束
+    out                                                             // 返回
+}                                                                   // build_block 结束
 
-/// 生成要追加到顶层 config.txt 的引导段。                                // 仅首次配置写入一次
-fn bootstrap_block() -> String {                                    // 生成函数
-    let eq_path = Config::eq_file();                                // 用户级 eq.txt 路径
-    format!("\n# WinHyperX managed equalizer (do not edit this block)\n\
-             Device: HyperX Cloud Alpha Wireless\n\
-             Include: {}\n", eq_path.display())                    // 引导块内容
-}                                                                   // bootstrap_block 结束
+/// 就地更新某个参数值；不存在则在末尾追加一条标准条目。                         // 返回是否发生变化
+fn set_value(entries: &mut Vec<Entry>, name: &str, value: &str) -> bool { // 更新函数
+    if let Some(e) = entries.iter_mut().find(|e| e.name == name) {   // 查找已有条目
+        if e.value == value { return false; }                        // 未变化
+        e.value = value.to_string();                                // 更新值
+        return true;                                                // 已变化
+    }                                                               // 查找结束
+    entries.push(Entry { name: name.to_string(), flag: 1, kind: 6, value: value.to_string() }); // 追加新条目
+    true                                                            // 已变化
+}                                                                   // set_value 结束
 
-/// 直接向顶层 config.txt 追加引导段（需进程具备管理员权限）。                // 成功返回 Ok(true)，权限不足返回 Ok(false)
-pub fn try_write_bootstrap() -> Result<bool, String> {              // 直接写入函数
-    if !apo_installed() {                                           // 未安装 APO
-        return Err("未检测到 Equalizer APO，请先安装 Equalizer APO 及 DTS APO 驱动".into()); // 返回提示
+/// 读取某个参数值。                                                       // 简化查询
+fn get_value<'a>(entries: &'a [Entry], name: &str) -> Option<&'a str> { // 查询函数
+    entries.iter().find(|e| e.name == name).map(|e| e.value.as_str()) // 返回首次匹配
+}                                                                   // get_value 结束
+
+/// 把浮点增益转换为 DTS GEQ 整数 dB 字符串。                                 // DTS Eagle 只接受整数字符串
+fn gain_str(g: f32) -> String {                                     // 格式化
+    format!("{}", g.round().clamp(-12.0, 12.0) as i32)              // 四舍五入并限幅 ±12 dB
+}                                                                   // gain_str 结束
+
+/// 根据音频端点友好名定位耳机对应的 DTS APO 键路径。                            // 返回 HKLM\SOFTWARE\DTS\APO\{GUID} 与 GUID
+fn locate_apo_key() -> Option<(String, String)> {                   // 定位函数
+    let root = open_key(MMDEVICES_RENDER, KEY_READ.0)?;             // 打开渲染端点根键
+    let mut idx = 0u32;                                             // 枚举索引
+    loop {                                                          // 遍历端点
+        let mut buf = [0u16; 128];                                  // 子键名缓冲
+        let mut len = buf.len() as u32;                             // 缓冲长度
+        let rc = unsafe { RegEnumKeyExW(root, idx, Some(windows::core::PWSTR(buf.as_mut_ptr())), &mut len, None, None, None, None) }; // 枚举
+        if rc.0 != 0 { break; }                                     // 枚举结束
+        idx += 1;                                                   // 下一个
+        let guid = String::from_utf16_lossy(&buf[..len as usize]);  // GUID 字符串
+        let prop_path = format!("{MMDEVICES_RENDER}\\{guid}\\Properties"); // 属性子键
+        if let Some(pk) = open_key(&prop_path, KEY_READ.0) {        // 打开属性
+            let friendly = read_string(pk, PKEY_DEVICE_FRIENDLY_NAME).unwrap_or_default(); // 友好名
+            unsafe { let _ = RegCloseKey(pk); }                             // 关闭属性键
+            if friendly.eq_ignore_ascii_case(HEADSET_NAME) {        // 命中耳机
+                let apo = format!("{DTS_APO_ROOT}\\{guid}");        // DTS APO 子键路径
+                if open_key(&apo, KEY_READ.0).is_some() {           // 确认 APO 已安装
+                    return Some((apo, guid));                       // 返回结果
+                }                                                   // 判断结束
+            }                                                       // 判断结束
+        }                                                           // 判断结束
+    }                                                               // 循环结束
+    unsafe { let _ = RegCloseKey(root); }                                   // 关闭根键
+    None                                                            // 未找到
+}                                                                   // locate_apo_key 结束
+
+/// 读取当前 DTS APO 状态（EQ 开关、10 段增益、DTS 空间音效、授权状态）。         // 只读，无副作用
+pub fn read_state() -> DtsState {                                   // 读取函数
+    let mut st = DtsState::default();                               // 默认状态
+    let Some((path, guid)) = locate_apo_key() else { return st; };  // 未找到则直接返回
+    st.available = true;                                            // 标记已找到 APO
+    st.endpoint_guid = guid;                                        // 记录端点
+    if let Some(k) = open_key(&path, KEY_READ.0 | KEY_SET_VALUE.0) { // 尝试以写权限打开
+        st.authorized = true;                                       // 具有写权限
+        unsafe { let _ = RegCloseKey(k); }                                  // 关闭
     }                                                               // 判断结束
-    if apo_configured() {                                           // 已配置，幂等返回
-        return Ok(true);                                            // 成功
+    let Some(k) = open_key(&path, KEY_READ.0) else { return st; };  // 只读打开
+    let Some(curr) = read_binary(k, "DtsApoCurrOpMode") else {      // 当前运行模式
+        unsafe { let _ = RegCloseKey(k); } return st;                       // 读取失败返回
+    };                                                              // 读取结束
+    let mode = get_value(&parse_block(&curr), "APO4-Operating Mode").unwrap_or("APO4-Game1").to_string(); // 模式名
+    st.operating_mode = mode.clone();                               // 保存模式
+    if let Some(g) = read_binary(k, "DtsApoGlobal") {               // 全局参数
+        st.apo_enabled = get_value(&parse_block(&g), "APO4-Process Enable") == Some("1"); // APO 总开关
     }                                                               // 判断结束
-    let mut file = match std::fs::OpenOptions::new().append(true).open(APO_CONFIG) { // 追加打开
-        Ok(f) => f,                                                 // 成功
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(false), // 需提权
-        Err(e) => return Err(format!("打开 Equalizer APO 配置失败: {e}")), // 其他错误
-    };                                                              // 打开结束
-    use std::io::Write;                                             // 引入 Write trait
-    file.write_all(bootstrap_block().as_bytes()).map_err(|e| e.to_string())?; // 追加引导段
-    Ok(true)                                                        // 成功
-}                                                                   // try_write_bootstrap 结束
+    let mode_value = format!("ApoOpMode:{mode}/APO4-Headphone");    // 当前模式对应的参数块名
+    if let Some(raw) = read_binary(k, &mode_value) {                // 读取参数块
+        let entries = parse_block(&raw);                            // 解析
+        st.eq_enabled = get_value(&entries, "SFX:Eagle-GEQ Enable") == Some("1"); // EQ 开关
+        st.dts_enabled = get_value(&entries, "SFX:Eagle-TBHDX Enable") == Some("1"); // DTS 空间音效
+        for i in 0..EQ_BANDS {                                      // 逐段读取增益
+            let name = format!("SFX:Eagle-GEQ Band{i} Gain");       // 参数名
+            let g = get_value(&entries, &name).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0); // 解析数值
+            st.gains_db[i] = g.clamp(-12.0, 12.0);                  // 写回对应档位（默认数组已预分配 10 段）
+        }                                                           // 循环结束
+    }                                                               // 判断结束
+    unsafe { let _ = RegCloseKey(k); }                                      // 关闭键
+    st                                                              // 返回状态
+}                                                                   // read_state 结束
 
-/// 以管理员权限静默重启自身执行 `--configure-apo`（仅首次配置时调用一次）。      // SW_HIDE=0 且不产生命令行窗口，仅弹 UAC
-pub fn elevate_once() -> Result<(), String> {                       // 提权函数
+/// 通知 DTS APO 重新加载参数（模拟 NGENUITY 的 Turn APO Off/On）。              // 短暂 0→1 切换，立即生效
+fn refresh_apo(k: HKEY, was_enabled: bool) -> Result<(), String> {  // 刷新函数
+    if !was_enabled { return Ok(()); }                              // 原本关闭则无需重载
+    let Some(g) = read_binary(k, "DtsApoGlobal") else { return Ok(()); }; // 读取失败忽略
+    let mut entries = parse_block(&g);                              // 解析
+    set_value(&mut entries, "APO4-Process Enable", "0");            // 先关闭
+    write_binary(k, "DtsApoGlobal", &build_block(&entries))?;       // 写关闭态
+    std::thread::sleep(std::time::Duration::from_millis(60));       // 短暂等待 APO 卸载
+    set_value(&mut entries, "APO4-Process Enable", "1");            // 再打开
+    write_binary(k, "DtsApoGlobal", &build_block(&entries))         // 写启用态，触发重载
+}                                                                   // refresh_apo 结束
+
+/// 将补丁写入 DTS APO 参数块并即时生效。                                     // 成功后返回最新状态
+pub fn apply(patch: &DtsPatch) -> Result<DtsState, String> {        // 写入函数
+    let (path, _) = locate_apo_key().ok_or_else(|| "未检测到 HyperX Cloud Alpha Wireless 的 DTS APO 驱动，请先在 NGENUITY 中安装 DTS 音频驱动".to_string())?; // 定位
+    let k = open_key(&path, KEY_READ.0 | KEY_SET_VALUE.0).ok_or_else(|| "DTS APO 键无写权限，请点击「授权音频控制」完成一次管理员授权".to_string())?; // 打开可写键
+    let result = (|| -> Result<(), String> {                        // 作用域用于确保关闭键
+        let curr_raw = read_binary(k, "DtsApoCurrOpMode").ok_or("读取 DTS 当前模式失败")?; // 模式块
+        let mode = get_value(&parse_block(&curr_raw), "APO4-Operating Mode").ok_or("DTS 运行模式为空")?.to_string(); // 模式名
+        let mode_value = format!("ApoOpMode:{mode}/APO4-Headphone"); // 参数块名
+        let raw = read_binary(k, &mode_value).ok_or_else(|| format!("缺少 {mode_value} 参数块"))?; // 读参数块
+        let mut entries = parse_block(&raw);                        // 解析
+        let mut changed = false;                                    // 变更标记
+        if let Some(on) = patch.eq_enabled {                        // EQ 开关
+            changed |= set_value(&mut entries, "SFX:Eagle-GEQ Enable", if on { "1" } else { "0" }); // 更新
+        }                                                           // 判断结束
+        if let Some(gains) = &patch.gains_db {                      // 10 段增益
+            if gains.len() != EQ_BANDS { return Err(format!("均衡器需要 {EQ_BANDS} 段增益")); } // 段数校验
+            for (i, g) in gains.iter().enumerate() {                // 逐段写入
+                let name = format!("SFX:Eagle-GEQ Band{i} Gain");   // 参数名
+                changed |= set_value(&mut entries, &name, &gain_str(*g)); // 更新
+            }                                                       // 循环结束
+        }                                                           // 判断结束
+        if let Some(on) = patch.dts_enabled {                       // DTS Headphone:X 开关
+            changed |= set_value(&mut entries, "SFX:Eagle-TBHDX Enable", if on { "1" } else { "0" }); // 更新
+        }                                                           // 判断结束
+        if changed {                                                // 有实际变化才写
+            write_binary(k, &mode_value, &build_block(&entries))?;  // 写回参数块
+            let state = read_state();                               // 读取总开关状态
+            refresh_apo(k, state.apo_enabled || patch.dts_enabled == Some(true))?; // 触发 APO 重载
+        }                                                           // 判断结束
+        Ok(())                                                      // 成功
+    })();                                                           // 执行结束
+    unsafe { let _ = RegCloseKey(k); }                                      // 关闭键
+    result?;                                                        // 传播错误
+    Ok(read_state())                                                // 返回最新状态
+}                                                                   // apply 结束
+
+/// 为当前用户授予该 DTS APO 键的读写权限（须以管理员权限调用）。                 // 一次授权后 WinHyperX 普通权限即可免 UAC 实时调 EQ/DTS
+pub fn grant_access() -> Result<(), String> {                       // 授权函数（已可写则幂等，否则补写 ACL）
+    let (path, _) = locate_apo_key().ok_or("未检测到 DTS APO 键，无法授权")?; // 定位
+    if read_state().authorized {                                    // 当前进程已具备写权限（Authenticated Users 默认可写）
+        log::info!("DTS APO already writable; skipping ACL edit");  // 记录
+        return Ok(());                                              // 直接成功
+    }                                                               // 判断结束
+    let key_path = wide(&path);                                     // 路径转宽字符
+    let process = unsafe { GetCurrentProcess() };                   // 当前进程伪句柄
+    let mut token = HANDLE::default();                              // 接收令牌
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.is_err() { // 打开令牌
+        return Err("获取进程令牌失败".into());                      // 返回错误
+    }                                                               // 判断结束
+    let mut len = 0u32;                                             // 需要的缓冲长度
+    let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut len) }; // 先查长度
+    if len == 0 { return Err("获取用户 SID 长度失败".into()); }     // 失败
+    let mut buf = vec![0u8; len as usize];                          // 分配缓冲
+    unsafe { GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr() as *mut core::ffi::c_void), len, &mut len) }.map_err(|e| format!("获取用户 SID 失败: {e}"))?; // 读取令牌用户
+    let user: TOKEN_USER = unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const TOKEN_USER) }; // 解析 TOKEN_USER
+    let ea = EXPLICIT_ACCESS_W {                                    // 显式授权项
+        grfAccessPermissions: KEY_READ.0 | KEY_SET_VALUE.0,         // 只读 + 写值
+        grfAccessMode: GRANT_ACCESS,                                // 允许
+        grfInheritance: NO_INHERITANCE,                             // 不继承
+        Trustee: TRUSTEE_W {                                        // 受托人 = 当前用户 SID
+            pMultipleTrustee: std::ptr::null_mut(),                 // 无多重受托人
+            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,          // 单受托人
+            TrusteeForm: TRUSTEE_IS_SID,                            // 以 SID 指定
+            TrusteeType: TRUSTEE_IS_USER,                           // 用户类型
+            ptstrName: windows::core::PWSTR(user.User.Sid.0 as *mut u16), // SID 指针
+        },                                                          // 受托人结束
+    };                                                              // 授权项结束
+    let mut new_acl = std::ptr::null_mut();                         // 接收新 DACL
+    let rc = unsafe { SetEntriesInAclW(Some(&[ea]), None, &mut new_acl) }; // 合并现有 ACL 并追加授权
+    if rc.0 != 0 { return Err(format!("构造 ACL 失败: {}", rc.0)); } // 失败
+    let rc = unsafe { SetNamedSecurityInfoW(PCWSTR(key_path.as_ptr()), SE_REGISTRY_KEY, DACL_SECURITY_INFORMATION, None, None, Some(new_acl.cast_const()), None) }; // 写回 DACL
+    unsafe { LocalFree(Some(HLOCAL(new_acl.cast()))) };              // 释放 ACL 内存
+    if rc.0 == 0 { Ok(()) } else { Err(format!("设置注册表权限失败: {}", rc.0)) } // 结果
+}                                                                   // grant_access 结束
+
+/// 以管理员权限静默重启自身执行 `--grant-dts-acl`（仅授权一次）。              // SW_HIDE=0 不弹命令行，仅弹系统 UAC
+pub fn elevate_grant() -> Result<(), String> {                      // 提权函数
     #[cfg(windows)]                                                 // 仅 Windows
     {
         #[link(name = "shell32")]                                   // ShellExecuteW 位于 shell32.dll
         extern "system" {                                           // 系统函数声明
-            fn ShellExecuteW(                                       // 执行外部程序
-                hwnd: isize,                                        // 父窗口句柄
-                operation: *const u16,                              // 动作（runas）
-                file: *const u16,                                   // 目标程序
-                parameters: *const u16,                             // 命令行参数
-                directory: *const u16,                              // 工作目录
-                show_cmd: i32,                                      // 显示方式（SW_HIDE）
-            ) -> isize;                                             // 返回 >32 表示成功
+            fn ShellExecuteW(hwnd: isize, operation: *const u16, file: *const u16, parameters: *const u16, directory: *const u16, show_cmd: i32) -> isize; // 声明
         }                                                           // 声明结束
         let exe = std::env::current_exe().map_err(|e| e.to_string())?; // 当前单 EXE 路径
-        let op: Vec<u16> = "runas\0".encode_utf16().collect();      // 请求管理员权限
-        let file: Vec<u16> = exe.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect(); // EXE 路径
-        let args: Vec<u16> = "--configure-apo\0".encode_utf16().collect(); // 提权子命令
-        let ret = unsafe { ShellExecuteW(0, op.as_ptr(), file.as_ptr(), args.as_ptr(), std::ptr::null(), 0) }; // 静默提权启动
-        if ret <= 32 {                                              // 失败或用户取消 UAC
-            return Err(format!("需要管理员权限以配置 Equalizer APO（ShellExecuteW={ret}）")); // 返回错误
-        }                                                           // 判断结束
+        let op: Vec<u16> = "runas\0".encode_utf16().collect();      // 请求提权
+        let file: Vec<u16> = wide(&exe.to_string_lossy());          // 程序路径
+        let args: Vec<u16> = "--grant-dts-acl\0".encode_utf16().collect(); // 提权子命令
+        let ret = unsafe { ShellExecuteW(0, op.as_ptr(), file.as_ptr(), args.as_ptr(), std::ptr::null(), 0) }; // 静默提权
+        if ret <= 32 { return Err(format!("需要管理员授权音频控制（ShellExecuteW={ret}）")); } // 取消或失败
         Ok(())                                                      // 已发起提权
-    }                                                               // Windows 分支结束
+    }                                                               // Windows 结束
     #[cfg(not(windows))]                                            // 非 Windows
-    { Err("Equalizer APO 仅支持 Windows".into()) }                  // 返回错误
-}                                                                   // elevate_once 结束
+    { Err("DTS APO 仅支持 Windows".into()) }                        // 返回错误
+}                                                                   // elevate_grant 结束
 
-/// 常用 EQ 预设（与 NGENUITY / AutoEq Harman 近似对齐）。                  // 返回 10 段增益数组
-#[cfg(test)]                                                        // 仅测试使用（UI 侧另存同款预设表）
-fn preset_gains(name: &str) -> Option<Vec<f32>> {                    // 预设查询
-    let g: [f32; EQ_BANDS] = match name {                           // 按名称匹配
+/// 常用 EQ 预设（与 UI 侧保持一致）。                                        // 返回 10 段整数 dB 增益
+#[cfg(test)]
+pub fn preset_gains(name: &str) -> Option<Vec<f32>> {               // 预设函数
+    let g: [f32; EQ_BANDS] = match name {                           // 匹配名称
         "平直" => [0.0; EQ_BANDS],                                  // 无修饰
-        "低音增强" => [6.0, 5.0, 3.5, 1.5, 0.0, 0.0, 0.5, 1.0, 1.0, 0.0], // 强调双音腔低频
-        "人声清晰" => [-1.5, -1.0, 0.0, 1.5, 3.0, 3.5, 2.0, 0.5, 0.0, -1.0], // 中频人声突出
-        "竞技定位" => [-2.0, -1.0, 0.0, 0.5, 1.0, 1.5, 2.5, 3.0, 2.5, 1.0], // 脚步声与定位
-        "Harman 校正" => [4.5, 3.0, 1.5, 0.5, -0.5, -1.0, -0.5, 0.5, 1.5, 1.0], // 近似 Harman 目标曲线
-        _ => return None,                                           // 未知预设
-    };                                                              // match 结束
-    Some(g.iter().map(|v| v.clamp(-EQ_MAX_GAIN, EQ_MAX_GAIN)).collect()) // 限幅后返回
+        "低音增强" => [6.0, 5.0, 4.0, 2.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0], // 强调双音腔低频
+        "人声清晰" => [-2.0, -1.0, 0.0, 2.0, 3.0, 4.0, 2.0, 0.0, -1.0, -1.0], // 人声突出
+        "竞技定位" => [-2.0, -1.0, 0.0, 1.0, 1.0, 2.0, 3.0, 3.0, 2.0, 1.0], // 脚步声定位
+        "Harman 校正" => [4.0, 3.0, 2.0, 0.0, -1.0, -1.0, 0.0, 1.0, 2.0, 1.0], // 近似 Harman 曲线
+        _ => return None,                                           // 未知
+    };                                                              // 匹配结束
+    Some(g.to_vec())                                                // 返回
 }                                                                   // preset_gains 结束
+
+/// 频段展示频率（仅用于 UI 标签，与 EQ_FREQS 同源）。                          // 保留导出供文档与测试
+#[allow(dead_code)]
+pub fn eq_frequencies() -> &'static [u32] {                         //  accessor
+    &EQ_FREQS                                                       // 返回静态表
+}                                                                   // eq_frequencies 结束
 
 #[cfg(test)]                                                        // 单元测试
 mod tests {                                                         // 测试模块
     use super::*;                                                   // 引入符号
-    use hyperx_core::config::EqSettings;                            // 引入 EQ 设置
 
-    #[test]                                                         // 10 段渲染测试
-    fn render_has_ten_filters() {                                   // 测试函数
-        let mut c = Config::default();                              // 默认配置
-        c.eq = EqSettings { enabled: true, gains_db: preset_gains("低音增强").unwrap(), ..Default::default() }; // 设置预设
-        let txt = render_eq_txt(&c);                                // 渲染
-        assert_eq!(txt.matches("Filter ").count(), EQ_BANDS);       // 应有 10 段
-        assert!(txt.contains("Preamp: -6.0 dB"));                   // 含预放大
+    #[test]                                                         // 参数块编解码往返测试
+    fn block_roundtrip() {                                          // 测试函数
+        let entries = vec![                                         // 构造两条真实参数
+            Entry { name: "APO4-Operating Mode".into(), flag: 1, kind: 6, value: "APO4-Game1".into() }, // 模式
+            Entry { name: "SFX:Eagle-GEQ Band0 Gain".into(), flag: 1, kind: 6, value: "6".into() }, // 增益
+        ];                                                          // 条目结束
+        let raw = build_block(&entries);                            // 编码
+        assert_eq!(parse_block(&raw), entries);                     // 解码一致
     }                                                               // 测试结束
 
-    #[test]                                                         // 预设段数校验
+    #[test]                                                         // 预设段数与限幅测试
     fn presets_length() {                                           // 测试函数
-        for name in ["平直", "低音增强", "人声清晰", "竞技定位", "Harman 校正"] { // 遍历预设
-            assert_eq!(preset_gains(name).unwrap().len(), EQ_BANDS); // 段数正确
+        for name in ["平直", "低音增强", "人声清晰", "竞技定位", "Harman 校正"] { // 遍历
+            let g = preset_gains(name).unwrap();                    // 查询
+            assert_eq!(g.len(), EQ_BANDS);                          // 段数正确
+            assert!(g.iter().all(|v| (-12.0..=12.0).contains(v)));  // 增益在范围内
         }                                                           // 循环结束
+    }                                                               // 测试结束
+
+    #[test]                                                         // DTS 参数块解析真机样本
+    fn parse_real_sample() {                                        // 测试函数
+        let mut raw = Vec::new();                                   // 构造样本
+        for (name, value) in [("APO4-Process Enable", "1"), ("SFX:Eagle-TBHDX Enable", "0")] { // 两组
+            let nb = (name.encode_utf16().count() * 2) as u32;      // 名称字节数
+            raw.extend_from_slice(&nb.to_le_bytes());               // 写入
+            raw.extend_from_slice(&1u32.to_le_bytes());             // flag
+            raw.extend_from_slice(&(value.len() as u32).to_le_bytes()); // 值长度
+            for u in name.encode_utf16() { raw.extend_from_slice(&u.to_le_bytes()); } // 名称
+            raw.push(6);                                            // kind
+            raw.extend_from_slice(value.as_bytes());                // 值
+        }                                                           // 循环结束
+        let entries = parse_block(&raw);                            // 解析
+        assert_eq!(get_value(&entries, "APO4-Process Enable"), Some("1")); // 校验
+        assert_eq!(get_value(&entries, "SFX:Eagle-TBHDX Enable"), Some("0")); // 校验
     }                                                               // 测试结束
 }                                                                   // 测试模块结束

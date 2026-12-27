@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1160" width="1600" height="1160" role="img" aria-labelledby="t d">
   <title id="t">WinHyperX 运行原理图</title>
-  <desc id="d">Windows 11 单 EXE 桌面应用完整链路：编译期内嵌、原生窗口与 WebView2、Axum 本地 REST、31 字节 0x21 HID 协议、首次运行保护、Equalizer APO 10 段均衡器、托盘与 Win11 Toast 低电量提醒。</desc>
+  <desc id="d">Windows 11 单 EXE 桌面应用完整链路：编译期内嵌、原生窗口与 WebView2、Axum 本地 REST、31 字节 0x21 HID 协议、首次运行保护、DTS APO4 直连的 DTS Headphone:X 与 10 段均衡器、托盘与 Win11 Toast 低电量提醒。</desc>
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#0b0d11"/>
@@ -60,7 +60,7 @@
   <rect x="0" y="0" width="1600" height="88" fill="url(#hdr)"/>
   <rect x="0" y="85" width="1600" height="3" fill="url(#red)"/>
   <text x="40" y="44" class="t1">WinHyperX 运行原理图</text>
-  <text x="40" y="70" class="sub">HyperX Cloud Alpha Wireless · Windows 11 单 EXE 原生管理控制台 · 真机 HID 0x21 协议 · Equalizer APO 10 段 EQ · Win11 Toast</text>
+  <text x="40" y="70" class="sub">HyperX Cloud Alpha Wireless · Windows 11 单 EXE 原生管理控制台 · 真机 HID 0x21 协议 · DTS APO4 直连 EQ/DTS · Win11 Toast</text>
   <rect x="1350" y="24" width="210" height="40" rx="8" fill="url(#red)"/>
   <text x="1455" y="50" text-anchor="middle" fill="#ffffff" font-size="15" font-weight="700">WinHyperX.exe</text>
 
@@ -113,8 +113,8 @@
   <text x="520" y="396" class="codeb">GET  /api/status       耳机缓存快照</text>
   <text x="520" y="416" class="codeb">GET/PUT /api/settings  开机启动 / 后台 / 低电量阈值</text>
   <text x="520" y="436" class="codeb">POST /api/headset      定时器 / 侧音 / 语音提示</text>
-  <text x="520" y="456" class="codeb">GET/PUT /api/eq        10 段 EQ + APO 状态</text>
-  <text x="520" y="472" class="codeb">POST /api/eq/configure 首次 APO 引导（UAC 一次）</text>
+  <text x="520" y="456" class="codeb">GET/PUT /api/eq        10 段 EQ + DTS 开关</text>
+  <text x="520" y="472" class="codeb">POST /api/eq/configure DTS APO 写权限检查/授权</text>
 
   <rect x="1002" y="350" width="536" height="136" rx="8" class="box"/>
   <text x="1020" y="374" class="h">共享状态与后台线程（main.rs）</text>
@@ -200,17 +200,17 @@
   <rect x="40" y="932" width="1520" height="196" rx="10" class="box" filter="url(#sh)"/>
 
   <rect x="62" y="952" width="470" height="156" rx="8" class="boxa"/>
-  <text x="80" y="976" class="h">Equalizer APO 10 段 EQ（eq.rs）</text>
-  <text x="80" y="998" class="b">前端实时 SVG 曲线 + 5 预设 + 10 段 ±12 dB 滑块</text>
-  <text x="80" y="1020" class="codea">Preamp: -6.0 dB</text>
-  <text x="80" y="1040" class="codea">Filter n: ON PK Fc 31..16000 Hz Gain ... Q 1.41</text>
-  <text x="80" y="1062" class="m">首次引导写 Program Files\EqualizerAPO\config\config.txt</text>
-  <text x="80" y="1080" class="m">（UAC 一次、SW_HIDE 无命令行）；之后仅写用户 eq.txt</text>
+  <text x="80" y="976" class="h">DTS APO4 直连：DTS:X + 10 段 EQ（eq.rs）</text>
+  <text x="80" y="998" class="b">与 NGENUITY 共用同一参数真源，双向同步即时生效</text>
+  <text x="80" y="1020" class="codea">HKLM\SOFTWARE\DTS\APO\{A7034E89-...}</text>
+  <text x="80" y="1040" class="codea">SFX:Eagle-TBHDX Enable / SFX:Eagle-GEQ Band0..9 Gain</text>
+  <text x="80" y="1062" class="m">按端点友好名定位 GUID，解析二进制参数块后写回</text>
+  <text x="80" y="1080" class="m">APO4-Process Enable 0→1 触发重载；权限不足时 UAC 授权一次</text>
 
   <rect x="566" y="952" width="450" height="156" rx="8" class="box"/>
   <text x="584" y="976" class="h">持久化与开机启动</text>
   <text x="584" y="998" class="codeb">%APPDATA%\HyperXAlpha\config.json</text>
-  <text x="584" y="1018" class="codeb">%APPDATA%\HyperXAlpha\eq.txt</text>
+  <text x="584" y="1018" class="codeb">HKLM\SOFTWARE\DTS\APO\{endpoint_guid}</text>
   <text x="584" y="1038" class="codeb">%APPDATA%\HyperXAlpha\winhyperx.log</text>
   <text x="584" y="1062" class="m">配置原子写（tmp + rename）；与 WinRazer 完全隔离</text>
   <text x="584" y="1080" class="m">HKCU\...\Run\WinHyperX = "&lt;exe&gt;" --tray-only</text>

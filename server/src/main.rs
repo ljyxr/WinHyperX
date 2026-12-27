@@ -41,9 +41,9 @@ struct Args {                                                       // 参数结
     /// 本地 REST 监听端口                                              // 默认 8741（与 WinRazer 8731 区分）
     #[arg(long, default_value_t = 8741)]
     port: u16,                                                      // 端口
-    /// 提权子命令：写入 Equalizer APO 顶层 Include 引导                 // 由 elevate_once 启动
+    /// 提权子命令：给当前用户授予 DTS APO 注册表键写权限                 // 由 elevate_grant 启动
     #[arg(long)]
-    configure_apo: bool,                                            // APO 首次配置
+    grant_dts_acl: bool,                                            // DTS APO 一次性授权
 }                                                                   // 结构体结束
 
 /// 控制器枚举：统一真机与模拟两种实现。                                   // 与 WinRazer 的 Controller 枚举同构
@@ -134,11 +134,10 @@ pub fn build_status(state: &AppState) -> StatusDto {                 // 构建�
 fn main() {                                                         // 入口
     let args = Args::parse();                                       // 解析参数
     init_logger();                                                  // 初始化极简文件日志
-    if args.configure_apo {                                         // 提权配置的静默子命令
-        match eq::try_write_bootstrap() {                           // 尝试写入引导段
-            Ok(true) => log::info!("Equalizer APO bootstrap configured"), // 成功
-            Ok(false) => log::warn!("Still no permission to configure Equalizer APO"), // 仍无权限
-            Err(e) => log::warn!("Equalizer APO bootstrap failed: {e}"), // 失败
+    if args.grant_dts_acl {                                         // 提权授权的静默子命令
+        match eq::grant_access() {                                  // 提权子进程补充 ACL（已有权限则幂等返回）
+            Ok(()) => log::info!("DTS APO write access granted"),   // 成功
+            Err(e) => log::warn!("DTS APO grant failed: {e}"),       // 失败
         }                                                           // 判断结束
         return;                                                     // 子命令执行完即退出
     }                                                               // 判断结束
@@ -185,10 +184,19 @@ fn main() {                                                         // 入口
         }                                                           // 判断结束
         drop(cfg);                                                  // 释放配置锁
     }                                                               // 作用域结束
-    // 同步用户级 EQ 文件，使 Equalizer APO 与配置一致                     // 即使尚未配置引导也先写用户文件
-    let cfg_snapshot = state.config.lock().unwrap().clone();        // 复制配置用于写文件
-    let _ = eq::save_eq(&cfg_snapshot);                             // 写 eq.txt
-    state.persist();                                                // 落盘首次硬件同步结果
+    // 启动时从 DTS APO 真源反向同步 EQ/DTS 状态到界面配置                   // 不主动写硬件，与 NGENUITY 共用同一套参数
+    let dts = eq::read_state();                                     // 读取当前 DTS APO 参数
+    log::info!("DTS APO: available={} authorized={} mode={} eq={} dts={}", // 记录诊断信息
+        dts.available, dts.authorized, dts.operating_mode, dts.eq_enabled, dts.dts_enabled); // 参数
+    if dts.available {                                              // 检测到 DTS APO
+        let mut cfg = state.config.lock().unwrap();                 // 配置写锁
+        cfg.eq.enabled = dts.eq_enabled;                            // 同步 EQ 开关
+        cfg.eq.gains_db = dts.gains_db.clone();                     // 同步 10 段增益
+        if cfg.eq.gains_db.len() != EQ_BANDS { cfg.eq.gains_db.resize(EQ_BANDS, 0.0); } // 补齐段数
+        cfg.eq.preset = if dts.gains_db.iter().all(|g| *g == 0.0) { "平直".into() } else { "自定义".into() }; // 预设推断
+        drop(cfg);                                                  // 释放
+        state.persist();                                            // 落盘
+    }                                                               // 判断结束
 
     let shutdown = Arc::new(AtomicBool::new(false));                // 全局退出标志
     let url = format!("http://127.0.0.1:{}/", args.port);           // 本地 UI 地址
@@ -321,60 +329,65 @@ async fn api_headset(                                               // 处理器
     Json(ApiResult::ok(build_status(&state)))                       // 返回最新状态
 }                                                                   // api_headset 结束
 
-/// GET /api/eq                                                       // 返回 10 段 EQ 与 APO 状态
+/// GET /api/eq                                                       // 实时返回 DTS APO 的 EQ 与空间音效状态
 async fn api_get_eq(State(state): State<Arc<AppState>>) -> Json<EqDto> { // 处理器
-    let cfg = state.config.lock().unwrap();                         // 读取配置
-    Json(EqDto {                                                    // 构造 DTO
-        enabled: cfg.eq.enabled,                                    // 是否启用
-        preamp_db: cfg.eq.preamp_db,                                // 预放大
-        gains_db: cfg.eq.normalized_gains(),                        // 10 段增益
-        preset: cfg.eq.preset.clone(),                              // 预设名
-        apo_installed: eq::apo_installed(),                         // APO 是否安装
-        apo_configured: eq::apo_configured(),                       // 是否已引导配置
-    })                                                              // 返回
+    Json(build_eq_dto(&state))                                      // 从 DTS APO 真源构造
 }                                                                   // api_get_eq 结束
 
-/// PUT /api/eq                                                       // 保存 10 段 EQ 并即时刷新用户级 eq.txt
+/// 构造 EQ DTO：以 DTS APO 实时参数为准，与本地预设名合并。                   // GET 与 PUT 响应共用
+fn build_eq_dto(state: &AppState) -> EqDto {                         // 辅助函数
+    let dts = eq::read_state();                                     // 读取真机 DTS APO
+    let cfg = state.config.lock().unwrap();                         // 读取预设名
+    EqDto {                                                         // 构造 DTO
+        enabled: if dts.available { dts.eq_enabled } else { cfg.eq.enabled }, // EQ 开关
+        preamp_db: cfg.eq.preamp_db,                                // 兼容字段（DTS APO 不使用）
+        gains_db: if dts.available { dts.gains_db.clone() } else { cfg.eq.normalized_gains() }, // 10 段增益
+        preset: cfg.eq.preset.clone(),                              // 预设名
+        dts_enabled: dts.dts_enabled,                               // DTS Headphone:X 开关
+        dts_available: dts.available,                               // DTS APO 是否存在
+        dts_authorized: dts.authorized,                             // 是否已授权写权限
+        operating_mode: dts.operating_mode,                         // 当前 DTS 模式
+    }                                                               // 返回
+}                                                                   // build_eq_dto 结束
+
+/// PUT /api/eq                                                       // 写入 DTS APO 的 EQ 与 DTS 开关并即时生效
 async fn api_put_eq(                                                // 处理器
     State(state): State<Arc<AppState>>,                             // 共享状态
     Json(dto): Json<EqDto>,                                         // 请求体
 ) -> Json<ApiResult<EqDto>> {                                       // 返回最新 EQ
+    let gains: Vec<f32> = dto.gains_db.into_iter().take(EQ_BANDS).map(|g| g.clamp(-12.0, 12.0)).collect(); // 限幅
+    let mut gains = gains;                                          // 可变长度
+    gains.resize(EQ_BANDS, 0.0);                                    // 补齐 10 段
+    let patch = eq::DtsPatch {                                      // 构造写入补丁
+        eq_enabled: Some(dto.enabled),                              // EQ 开关
+        gains_db: Some(gains.clone()),                              // 10 段增益
+        dts_enabled: Some(dto.dts_enabled),                         // DTS 空间音效
+    };                                                              // 补丁结束
+    if let Err(e) = eq::apply(&patch) {                             // 写 DTS APO 真源
+        return Json(ApiResult::err(format!("应用 DTS 音频设置失败: {e}"))); // 返回错误
+    }                                                               // 判断结束
     {                                                               // 作用域
         let mut cfg = state.config.lock().unwrap();                 // 配置写锁
-        cfg.eq.enabled = dto.enabled;                               // 启用开关
-        cfg.eq.preamp_db = dto.preamp_db.clamp(-30.0, 0.0);         // 预放大限幅
-        cfg.eq.gains_db = dto.gains_db.into_iter().take(EQ_BANDS).map(|g| g.clamp(-12.0, 12.0)).collect(); // 限幅
-        cfg.eq.gains_db.resize(EQ_BANDS, 0.0);                      // 补齐 10 段
-        cfg.eq.preset = dto.preset;                                 // 预设名
-        if let Err(e) = eq::save_eq(&cfg) {                         // 写用户级 eq.txt + config.json
-            return Json(ApiResult::err(format!("保存均衡器失败: {e}"))); // 返回错误
-        }                                                           // 判断结束
-    }                                                               // 释放配置锁
-    Json(ApiResult::ok(api_get_eq_inner(&state)))                   // 返回最新 EQ
+        cfg.eq.enabled = dto.enabled;                               // 同步 EQ 开关
+        cfg.eq.gains_db = gains;                                    // 同步增益
+        cfg.eq.preset = dto.preset;                                 // 同步预设名
+        drop(cfg);                                                  // 释放
+        state.persist();                                            // 落盘
+    }                                                               // 释放锁
+    Json(ApiResult::ok(build_eq_dto(&state)))                       // 返回最新 EQ
 }                                                                   // api_put_eq 结束
 
-/// 构造 EQ DTO（供 PUT 响应复用）。                                      // 避免重复锁定代码
-fn api_get_eq_inner(state: &AppState) -> EqDto {                     // 辅助函数
-    let cfg = state.config.lock().unwrap();                         // 读取配置
-    EqDto {                                                         // 构造
-        enabled: cfg.eq.enabled,                                    // 启用
-        preamp_db: cfg.eq.preamp_db,                                // 预放大
-        gains_db: cfg.eq.normalized_gains(),                        // 增益
-        preset: cfg.eq.preset.clone(),                              // 预设
-        apo_installed: eq::apo_installed(),                         // APO 安装
-        apo_configured: eq::apo_configured(),                       // APO 已配置
-    }                                                               // 返回
-}                                                                   // api_get_eq_inner 结束
-
-/// POST /api/eq/configure                                            // 首次配置 Equalizer APO（尝试直接写，失败则提权一次）
+/// POST /api/eq/configure                                            // 一次性授予当前用户对 DTS APO 键的写权限
 async fn api_configure_eq() -> Json<ApiResult<Empty>> {              // 处理器
-    match eq::try_write_bootstrap() {                               // 尝试直接追加引导段
-        Ok(true) => Json(ApiResult::ok(Empty {})),                  // 直接成功（已提权运行）
-        Ok(false) => match eq::elevate_once() {                     // 权限不足：请求 UAC 一次
-            Ok(()) => Json(ApiResult::ok(Empty {})),                // 已发起提权
-            Err(e) => Json(ApiResult::err(e)),                      // 用户取消或失败
-        },                                                          // 提权分支结束
-        Err(e) => Json(ApiResult::err(e)),                          // APO 未安装等错误
+    match eq::grant_access() {                                      // 先尝试直接授权（已具备写权限则成功）
+        Ok(()) => Json(ApiResult::ok(Empty {})),                    // 直接成功
+        Err(e) => {                                                 // 记录失败原因后再决定是否提权
+            log::warn!("grant_access failed: {e}");                 // 日志
+            match eq::elevate_grant() {                             // 权限不足：请求 UAC 提权一次
+                Ok(()) => Json(ApiResult::ok(Empty {})),            // 已发起提权
+                Err(err) => Json(ApiResult::err(err)),              // 用户取消或失败
+            }                                                       // 提权分支结束
+        }                                                           // 授权失败分支结束
     }                                                               // 判断结束
 }                                                                   // api_configure_eq 结束
 
