@@ -278,7 +278,13 @@ fn App() -> impl IntoView {                                         // 组件函
                     </Card>                                         // 概览卡片结束
                     <Card title="快捷操作" hint="Quick">             // 快捷操作卡片
                         <div class="row">                           // 按钮行
-                            <button class="btn" on:click=move |_| { let f = load_all; f(); }>"刷新设备"</button> // 刷新
+                            <button class="btn" on:click=move |_| { // 刷新按钮：主动读一次真机
+                                let f = load_all;                   // 复制加载闭包（Copy）
+                                spawn_local(async move {            // 异步发起真机刷新
+                                    let _ = api_call::<StatusDto>("api/refresh", "POST", None).await; // 批量管道化读 HID（~200ms）
+                                    f();                            // 刷新完成后同步全部界面数据
+                                });                                 // 异步任务结束
+                            }>"刷新设备"</button>                    // 刷新按钮结束
                             <button class="btn" on:click=move |_| set_tab.set(2)>"调整均衡器"</button> // 跳 EQ
                         </div>                                      // 按钮行结束
                     </Card>                                         // 快捷卡片结束

@@ -23,7 +23,7 @@ use windows::Win32::Storage::FileSystem::{                          // CreateFil
     FILE_SHARE_MODE, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResultEx, OVERLAPPED}; // 重叠 IO 与超时控制
-use windows::Win32::System::Threading::CreateEventW;                // 重叠 IO 事件对象
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent}; // 重叠 IO 事件对象与重置
 
 /// GUID_DEVINTERFACE_HID                                            // Windows HID 接口类 GUID
 const GUID_DEVINTERFACE_HID: GUID = GUID::from_u128(0x4D1E55B2_F16F_11CF_88CB_001111000030); // 标准 GUID
@@ -174,6 +174,7 @@ pub fn enumerate() -> Result<Vec<HidInterface>, String> {            // 返回�
 /// 打开供应商控制接口的运行时句柄。                                    // 封装 Feature/Interrupt 读写
 pub struct HidDevice {                                              // 设备句柄包装
     handle: SendHandle,                                             // Win32 HANDLE
+    event: SendHandle,                                              // 复用的重叠 IO 事件句柄（避免每条命令创建/关闭内核对象）
     pub info: HidInterface,                                         // 对应的接口描述
 }                                                                   // 结构体结束
 
@@ -197,7 +198,11 @@ impl HidDevice {                                                    // 设备读
             )
         }
         .map_err(|e| format!("CreateFileW vendor interface: {e}"))?; // 错误转换
-        Ok(Some(Self { handle: SendHandle(handle), info }))         // 返回设备
+        let event = unsafe {                                        // 创建一次手动重置事件供全部重叠 IO 复用
+            CreateEventW(None, true, false, None)                   // manual_reset=true，初始无信号
+        }
+        .map_err(|e| format!("CreateEventW HID IO: {e}"))?;          // 错误转换
+        Ok(Some(Self { handle: SendHandle(handle), event: SendHandle(event), info })) // 返回设备
     }                                                               // open_vendor 结束
 
     /// 通过 HidD_SetFeature 写出一条 Feature Report（31 字节）。         // 对应 SET_FEATURE 控制传输
@@ -240,29 +245,26 @@ impl HidDevice {                                                    // 设备读
 
     /// 通过 WriteFile 写出 OUTPUT/Interrupt 报告（31 字节）。             // 本机接收器 feat=0、in=out=31，实际通道为 Interrupt
     pub fn write_output_timeout(&self, data: &[u8], timeout_ms: u32) -> Result<usize, String> { // 写输出报告
-        let event = unsafe { CreateEventW(None, true, false, None) }.map_err(|e| format!("CreateEventW: {e}"))?; // 创建信号事件
-        let mut ov = OVERLAPPED { hEvent: event, ..Default::default() }; // 绑定事件到重叠结构
+        unsafe { let _ = ResetEvent(self.event.0); }                // 复用事件前清零信号，防止误判上次完成
+        let mut ov = OVERLAPPED { hEvent: self.event.0, ..Default::default() }; // 绑定复用事件到重叠结构
         let mut written = 0u32;                                     // 实际写出字节数
         let res = unsafe { WriteFile(self.handle.0, Some(data), Some(&mut written), Some(&mut ov)) }; // 发起异步写
-        let out = self.finish_overlapped(&mut ov, res, &mut written, timeout_ms).map(|()| written as usize); // 等待完成
-        unsafe { let _ = CloseHandle(event); }                      // 释放事件句柄
-        out                                                         // 返回写出长度
+        self.finish_overlapped(&mut ov, res, &mut written, timeout_ms).map(|()| written as usize) // 限时等待并返回长度
     }                                                               // write_output_timeout 结束
 
     /// 通过 ReadFile 读取 INPUT/Interrupt 报告（带超时保护）。             // 对应 Linux hidraw read_timeout
     pub fn read_input_timeout(&self, data: &mut [u8], timeout_ms: u32) -> Result<usize, String> { // 读输入报告
-        let event = unsafe { CreateEventW(None, true, false, None) }.map_err(|e| format!("CreateEventW: {e}"))?; // 创建信号事件
-        let mut ov = OVERLAPPED { hEvent: event, ..Default::default() }; // 绑定事件
+        unsafe { let _ = ResetEvent(self.event.0); }                // 复用事件前清零信号
+        let mut ov = OVERLAPPED { hEvent: self.event.0, ..Default::default() }; // 绑定复用事件
         let mut read = 0u32;                                        // 实际读取字节数
         let res = unsafe { ReadFile(self.handle.0, Some(data), Some(&mut read), Some(&mut ov)) }; // 发起异步读
-        let out = self.finish_overlapped(&mut ov, res, &mut read, timeout_ms).map(|()| read as usize); // 限时等待
-        unsafe { let _ = CloseHandle(event); }                      // 释放事件句柄
-        out                                                         // 返回读取长度
+        self.finish_overlapped(&mut ov, res, &mut read, timeout_ms).map(|()| read as usize) // 限时等待并返回长度
     }                                                               // read_input_timeout 结束
 }                                                                   // impl 结束
 
 impl Drop for HidDevice {                                           // 析构时关闭句柄
     fn drop(&mut self) {                                            // Drop trait
-        unsafe { let _ = CloseHandle(self.handle.0); }              // 关闭 Win32 句柄
+        unsafe { let _ = CloseHandle(self.event.0); }               // 关闭复用的 IO 事件句柄
+        unsafe { let _ = CloseHandle(self.handle.0); }              // 关闭 Win32 设备句柄
     }                                                               // drop 结束
 }                                                                   // impl Drop 结束

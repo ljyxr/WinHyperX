@@ -18,7 +18,7 @@ use hyperx_core::controller::{HeadsetSnapshot, HyperXController};   // 耳机高
 use hyperx_core::protocol::SleepTimer;                              // 定时器枚举
 use hyperx_core::transport::{MockTransport, RealTransport};        // 传输层
 use std::sync::atomic::{AtomicBool, Ordering};                      // 原子退出标志
-use std::sync::{Arc, Mutex};                                        // 共享状态锁
+use std::sync::{Arc, Mutex, RwLock};                                // 共享状态锁（快照独立读写锁，读取不被 HID 刷新阻塞）
 use std::time::{Duration, Instant};                                 // 时长与时间点
 use tower_http::cors::{Any, CorsLayer};                             // 本地 CORS（WebView2 同源，按需放开）
 
@@ -99,7 +99,8 @@ impl Controller {                                                   // 统一方
 
 /// 全局应用状态。                                                      // 由 Axum 线程、监听线程、托盘线程共享
 pub struct AppState {                                               // 状态结构
-    pub(crate) controller: Mutex<Controller>,                       // 耳机控制器
+    pub(crate) controller: Mutex<Controller>,                       // 耳机控制器（仅写路径与后台刷新持有）
+    pub(crate) snapshot: RwLock<HeadsetSnapshot>,                   // 独立只读快照：GET /api/status 永不等待 HID IO
     pub config: Mutex<Config>,                                      // 全局配置
     pub write_lock: Mutex<()>,                                      // 串行化用户写入与监听刷新
     pub simulated: bool,                                            // 是否模拟模式
@@ -114,9 +115,26 @@ impl AppState {                                                     // 状态辅
     }                                                               // persist 结束
 }                                                                   // impl 结束
 
+/// 立即刷新耳机状态并发布到只读快照。                                    // 串行化 HID 访问，返回最新快照
+fn refresh_now(state: &AppState) -> HeadsetSnapshot {                // 刷新入口
+    let _g = state.write_lock.lock().unwrap();                      // 与用户写入串行
+    let mut ctrl = state.controller.lock().unwrap();                // 控制器锁
+    let _ = ctrl.refresh();                                         // 批量刷新（管道化）
+    let snap = ctrl.snapshot();                                     // 取出最新快照
+    drop(ctrl);                                                     // 先释放控制器锁
+    drop(_g);                                                       // 再释放写锁
+    *state.snapshot.write().unwrap() = snap.clone();                // 发布只读快照（无 HID 开销）
+    snap                                                            // 返回快照
+}                                                                   // refresh_now 结束
+
+/// 将控制器当前快照发布到只读快照（写入硬件后调用）。                      // 不执行 HID 读取
+fn publish_snapshot(state: &AppState, snap: HeadsetSnapshot) {      // 发布函数
+    *state.snapshot.write().unwrap() = snap;                        // 覆盖快照
+}                                                                   // publish_snapshot 结束
+
 /// 构建 GET /api/status 的响应 DTO。                                   // 由主流程与托盘共用，保证文案一致
 pub fn build_status(state: &AppState) -> StatusDto {                 // 构建函数
-    let snap = state.controller.lock().unwrap().snapshot();         // 取得缓存快照
+    let snap = state.snapshot.read().unwrap().clone();              // 只读快照（不触碰控制器锁与 HID）
     StatusDto {                                                     // 填充 DTO
         connected: snap.connected,                                  // 连接态
         battery_percent: snap.battery_percent,                      // 电量
@@ -161,6 +179,7 @@ fn main() {                                                         // 入口
 
     let state = Arc::new(AppState {                                 // 构造共享状态
         controller: Mutex::new(controller),                         // 控制器
+        snapshot: RwLock::new(HeadsetSnapshot::default()),          // 独立只读快照（下方首次刷新填充）
         config: Mutex::new(config.clone()),                         // 配置
         write_lock: Mutex::new(()),                                 // 写锁
         simulated: args.simulate,                                   // 命令行模拟标记
@@ -170,7 +189,7 @@ fn main() {                                                         // 入口
     {                                                               // 作用域
         let _g = state.write_lock.lock().unwrap();                  // 持有写锁
         let mut ctrl = state.controller.lock().unwrap();            // 控制器锁
-        let _ = ctrl.refresh();                                     // 首次刷新
+        let _ = ctrl.refresh();                                     // 首次刷新（批量管道化）
         let snap = ctrl.snapshot();                                 // 取得硬件当前值
         let mut cfg = state.config.lock().unwrap();                 // 配置写锁
         if snap.connected {                                         // 耳机已连接
@@ -183,6 +202,10 @@ fn main() {                                                         // 入口
             }                                                       // 分支结束
         }                                                           // 判断结束
         drop(cfg);                                                  // 释放配置锁
+        let final_snap = ctrl.snapshot();                           // 取得最终快照
+        drop(ctrl);                                                 // 释放控制器锁
+        drop(_g);                                                   // 释放写锁
+        publish_snapshot(&state, final_snap);                       // 发布到独立只读快照
     }                                                               // 作用域结束
     // 启动时从 DTS APO 真源反向同步 EQ/DTS 状态到界面配置                   // 不主动写硬件，与 NGENUITY 共用同一套参数
     let dts = eq::read_state();                                     // 读取当前 DTS APO 参数
@@ -320,11 +343,13 @@ async fn api_headset(                                               // 处理器
         state.config.lock().unwrap().headset.voice_prompts = on;    // 保存
         changed = true;                                             // 标记已有用户显式写入
     }                                                               // 判断结束
+    let snap = ctrl.snapshot();                                     // 取得写入后的快照
     drop(ctrl);                                                     // 释放控制器锁
     if changed {                                                    // 仅成功写入后解除首次运行保护
         state.config.lock().unwrap().headset_initialized = true;    // 后续启动/重连才恢复用户设置
     }                                                               // 判断结束
     drop(_g);                                                       // 释放写锁
+    publish_snapshot(&state, snap);                                 // 立即发布到只读快照
     state.persist();                                                // 落盘
     Json(ApiResult::ok(build_status(&state)))                       // 返回最新状态
 }                                                                   // api_headset 结束
@@ -393,11 +418,7 @@ async fn api_configure_eq() -> Json<ApiResult<Empty>> {              // 处理�
 
 /// POST /api/refresh                                                 // 立即刷新耳机状态
 async fn api_refresh(State(state): State<Arc<AppState>>) -> Json<ApiResult<StatusDto>> { // 处理器
-    let _g = state.write_lock.lock().unwrap();                      // 串行化
-    let mut ctrl = state.controller.lock().unwrap();                // 控制器锁
-    let _ = ctrl.refresh();                                         // 刷新
-    drop(ctrl);                                                     // 释放
-    drop(_g);                                                       // 释放
+    let _ = refresh_now(&state);                                    // 批量管道化刷新并发布快照
     Json(ApiResult::ok(build_status(&state)))                       // 返回
 }                                                                   // api_refresh 结束
 
@@ -418,28 +439,26 @@ async fn api_sim_battery(                                           // 处理器
             c.transport_mut().connected = v;                        // 设置
         }                                                           // 判断结束
         let _ = c.refresh();                                        // 同步快照
+        let snap = c.snapshot();                                    // 取出快照
         drop(ctrl);                                                 // 释放锁
+        publish_snapshot(&state, snap);                             // 发布只读快照
         return Json(ApiResult::ok(build_status(&state)));           // 返回状态
     }                                                               // 模拟分支结束
     drop(ctrl);                                                     // 释放锁
     Json(ApiResult::err("仅模拟模式支持此接口"))                       // 真机拒绝
 }                                                                   // api_sim_battery 结束
 
-/// 耳机状态监听线程：每 5 秒刷新电量/充电，每 60 秒全量同步；                 // 检测重连后延迟 2 秒恢复用户设置
+/// 耳机状态监听线程：每 2 秒批量管道化刷新全部只读状态；每 60 秒全量同步配置； // 检测重连后延迟 2 秒恢复用户设置
 fn spawn_monitor_thread(state: Arc<AppState>) {                     // 启动函数
     std::thread::Builder::new().name("winhyperx-monitor".into()).spawn(move || { // 命名线程
         let mut tick = 0usize;                                      // 循环计数
-        let mut was_connected = state.controller.lock().unwrap().snapshot().connected; // 上次连接态
+        let mut was_connected = state.snapshot.read().unwrap().connected; // 上次连接态（读独立快照，无 HID 开销）
         loop {                                                      // 常驻循环
-            std::thread::sleep(Duration::from_secs(5));             // 5 秒一次，低开销
+            std::thread::sleep(Duration::from_secs(2));             // 2 秒一次，比原 5 秒更及时且单次仅约 200ms
             tick += 1;                                              // 计数加一
-            // 刷新作用域：写锁与控制器锁在块结束时必然释放，避免同线程重复加锁自死锁 // 关键修复
-            let connected = {                                       // 独立作用域
-                let _g = state.write_lock.lock().unwrap();          // 与用户写入串行
-                let mut ctrl = state.controller.lock().unwrap();    // 控制器锁
-                let _ = ctrl.refresh();                             // 刷新缓存（只读命令已排除无响应项）
-                ctrl.snapshot().connected                           // 取出当前连接态
-            };                                                      // 锁在此处释放
+            // refresh_now 内部写锁与控制器锁在返回前必然释放，并发布只读快照 // 避免同线程重复加锁自死锁
+            let snap = refresh_now(&state);                         // 批量刷新并发布快照
+            let connected = snap.connected;                         // 取出当前连接态
             if connected && !was_connected {                        // 检测到新连接/开机
                 let cfg = state.config.lock().unwrap().clone();     // 复制配置避免持锁睡眠
                 if cfg.headset_initialized {                        // 仅用户显式改过设置才自动恢复
@@ -449,21 +468,19 @@ fn spawn_monitor_thread(state: Arc<AppState>) {                     // 启动函
                     let mut ctrl2 = state.controller.lock().unwrap(); // 重新获取控制器
                     ctrl2.apply_saved(&cfg);                        // 恢复定时器/侧音/语音提示
                     let _ = ctrl2.refresh();                        // 同步缓存
+                    let restored = ctrl2.snapshot();                // 取得恢复后快照
+                    drop(ctrl2);                                    // 释放控制器锁
+                    drop(_g2);                                      // 释放写锁
+                    publish_snapshot(&state, restored);             // 发布恢复后快照
                 } else {                                            // 首次运行：以硬件当前值为准同步配置
                     log::info!("Headset connected; adopting hardware settings without overwrite"); // 记录
-                    let snap = {                                    // 独立作用域取快照
-                        state.controller.lock().unwrap().snapshot() // 读取硬件快照
-                    };                                              // 释放控制器锁
                     let mut c = state.config.lock().unwrap();       // 配置写锁
                     c.headset.sleep_timer = snap.sleep_timer;       // 同步定时器
                     c.headset.voice_prompts = snap.voice_prompts;   // 同步语音提示
                     drop(c);                                        // 释放
                     state.persist();                                // 落盘
                 }                                                   // 分支结束
-            } else if tick % 12 == 0 {                              // 每 60 秒全量持久化一次缓存状态
-                let snap = {                                        // 独立作用域取快照
-                    state.controller.lock().unwrap().snapshot()     // 取得快照
-                };                                                  // 释放控制器锁
+            } else if tick % 30 == 0 {                              // 每 60 秒（2s × 30）持久化一次缓存状态
                 let mut cfg = state.config.lock().unwrap();         // 配置锁
                 cfg.headset.sleep_timer = snap.sleep_timer;         // 同步用户可能从耳机物理按键改过的定时器
                 cfg.headset.voice_prompts = snap.voice_prompts;     // 同步语音提示
@@ -482,7 +499,7 @@ fn spawn_battery_alert_thread(state: Arc<AppState>, shutdown: Arc<AtomicBool>) {
         let mut last_alert = Instant::now() - Duration::from_secs(3600); // 首次可立即提醒
         while !shutdown.load(Ordering::Relaxed) {                   // 主循环
             std::thread::sleep(Duration::from_secs(2));             // 每 2 秒检查一次缓存
-            let snap = state.controller.lock().unwrap().snapshot(); // 读取缓存快照
+            let snap = state.snapshot.read().unwrap().clone();      // 读取独立只读快照（零 HID 开销）
             let threshold = state.config.lock().unwrap().low_battery_alert_percent; // 阈值
             let is_low = threshold > 0 && snap.connected && !snap.charging // 已连接、未充电且电量不高于阈值
                 && snap.battery_percent <= threshold;               // 低电量判定

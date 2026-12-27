@@ -20,6 +20,10 @@ impl std::error::Error for TransportError {}                        // 实现 Er
 pub trait HyperXTransport: Send {                                   // trait 定义
     /// 发送读命令并等待设备返回对应命令的响应报告。                      // 返回完整的 31 字节报告
     fn query(&mut self, cmd: u8) -> Result<VendorReport, TransportError>; // 查询
+    /// 批量查询多条只读命令，返回与输入一一对应的值。                     // 默认逐条回退；真机用管道化重叠无线往返
+    fn query_batch(&mut self, cmds: &[u8]) -> Vec<Option<u8>> {    // 默认批量实现
+        cmds.iter().map(|&c| self.query(c).ok().map(|r| r.value())).collect() // 逐条查询并提取值
+    }                                                               // query_batch 结束
     /// 发送写命令（可附带参数值）。                                    // 尽力写入，调用方可回读校验
     fn write(&mut self, cmd: u8, value: u8) -> Result<(), TransportError>; // 写入
     /// 是否为真实 HID 设备（模拟模式需要在 UI 标识）。                   // 布尔标志
@@ -45,8 +49,14 @@ impl RealTransport {                                                // 构造函
     }                                                               // device 结束
 }                                                                   // impl 结束
 
-/// 真机 IO 超时上限（毫秒）：足以覆盖耳机无线电唤醒，又不会卡死后台线程。      // 与 HeadsetControl 的 2000ms 等价
-const IO_TIMEOUT_MS: u32 = 1500;                                    // 1.5 秒
+use std::time::{Duration, Instant};                                 // 批量查询的时间预算与计时
+
+/// 真机 IO 超时上限（毫秒）：真机实测单条响应 91~160ms，400ms 覆盖无线唤醒又避免休眠时久等。 // 原 1500ms 在耳机休眠时会让后台线程卡数秒
+const IO_TIMEOUT_MS: u32 = 400;                                     // 400 毫秒
+/// 批量查询总读取预算（毫秒）：覆盖 5 条命令管道化往返（实测 199ms）并留出抖动余量。 // 超时即停止等待，缺失项最多补查 2 条
+const BATCH_READ_BUDGET_MS: u64 = 900;                              // 900 毫秒
+/// 批量查询单包等待上限（毫秒）：小于总预算，便于及时检查是否收齐。          // 收到全部响应后立即返回
+const BATCH_SLICE_MS: u32 = 240;                                    // 240 毫秒
 /// 写命令 ACK 短等待（毫秒）：实测 ACK 在 20ms 内到达；无 ACK 命令也不会久等。   // 0x10=0 关闭侧音不回 ACK
 const ACK_WAIT_MS: u32 = 120;                                       // 120 毫秒
 
@@ -65,7 +75,7 @@ impl HyperXTransport for RealTransport {                            // 真机传
         self.drain_pending_ack();                                   // 先排空上一写命令 ACK
         let req = VendorReport::request(cmd, 0);                    // 构造 31 字节 Output Report
         self.device.write_output_timeout(&req.bytes, IO_TIMEOUT_MS).map_err(TransportError)?; // 写出请求
-        for _ in 0..6 {                                             // 最多读 6 包，跳过主动事件与残留 ACK
+        for _ in 0..4 {                                             // 最多读 4 包，跳过主动事件与残留 ACK
             let mut resp = [0u8; REPORT_SIZE];                      // 31 字节 Input Report 缓冲
             let n = self.device.read_input_timeout(&mut resp, IO_TIMEOUT_MS).map_err(TransportError)?; // 限时读响应
             if n < 4 { continue; }                                  // 过短跳过
@@ -76,6 +86,44 @@ impl HyperXTransport for RealTransport {                            // 真机传
         }                                                           // 循环结束
         Err(TransportError(format!("no matching response for cmd 0x{cmd:02x}"))) // 未匹配错误
     }                                                               // query 结束
+
+    /// 管道化批量查询：先连续写出全部请求，再按命令码收集响应，重叠无线往返。    // 真机 5 条从 359ms 降到 199ms
+    fn query_batch(&mut self, cmds: &[u8]) -> Vec<Option<u8>> {     // 批量查询实现
+        let mut out = vec![None; cmds.len()];                       // 结果与命令一一对应
+        if cmds.is_empty() { return out; }                          // 空列表直接返回
+        self.drain_pending_ack();                                   // 先排空上一写命令 ACK
+        for &cmd in cmds {                                          // 连续写出全部请求（写实测仅 2ms）
+            let req = VendorReport::request(cmd, 0);                // 构造请求报文
+            if self.device.write_output_timeout(&req.bytes, IO_TIMEOUT_MS).is_err() { // 写失败
+                break;                                              // 跳出写入，缺失项交由补查
+            }                                                       // 判断结束
+        }                                                           // 写循环结束
+        let deadline = Instant::now() + Duration::from_millis(BATCH_READ_BUDGET_MS); // 总读取预算
+        while out.iter().any(|v| v.is_none()) {                     // 收齐前持续读取
+            let left = deadline.saturating_duration_since(Instant::now()).as_millis(); // 剩余预算
+            if left == 0 { break; }                                 // 预算耗尽退出
+            let slice_ms = left.min(BATCH_SLICE_MS as u128) as u32; // 单包等待上限
+            let mut resp = [0u8; REPORT_SIZE];                      // 31 字节输入缓冲
+            let n = match self.device.read_input_timeout(&mut resp, slice_ms) { // 限时读响应
+                Ok(n) => n,                                         // 读取成功
+                Err(_) => break,                                    // 无更多响应：停止等待
+            };                                                      // 匹配结束
+            if n < 4 { continue; }                                  // 过短包跳过
+            let report = VendorReport::from_bytes(resp);            // 包装报告
+            if !report.is_valid() { continue; }                     // 忽略无效魔数
+            if let Some(pos) = cmds.iter().position(|&c| c == report.cmd()) { // 匹配请求命令（跳过主动事件）
+                out[pos] = Some(report.value());                    // 写入对应槽位（重复包忽略）
+            }                                                       // 匹配结束
+        }                                                           // 读循环结束
+        let mut retries = 0usize;                                   // 缺失命令补查计数
+        for (i, &cmd) in cmds.iter().enumerate() {                  // 逐项检查缺失
+            if out[i].is_none() && retries < 2 {                    // 最多补查两条，避免耳机休眠时久等
+                retries += 1;                                       // 计数加一
+                if let Ok(r) = self.query(cmd) { out[i] = Some(r.value()); } // 回退逐条查询
+            }                                                       // 判断结束
+        }                                                           // 补查结束
+        out                                                         // 返回结果数组
+    }                                                               // query_batch 结束
 
     fn write(&mut self, cmd: u8, value: u8) -> Result<(), TransportError> { // 写入流程
         self.drain_pending_ack();                                   // 先排空上一写命令 ACK

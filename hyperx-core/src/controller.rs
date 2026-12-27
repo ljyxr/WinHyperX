@@ -53,24 +53,33 @@ impl<T: HyperXTransport> HyperXController<T> {                      // 控制器
         &mut self.transport                                         // 返回
     }                                                               // transport_mut 结束
 
-    /// 刷新一次只读状态（连接 / 电量 / 充电 / 定时器 / 语音提示）。           // 真机验证 0x20/0x22/0x23 无独立状态可读，侧音由配置记忆
+    /// 批量刷新一次只读状态（连接 / 电量 / 充电 / 定时器 / 语音提示）。       // 真机以管道化合并无线往返，从 359ms 降到 199ms
+    /// 真机验证 0x20/0x22/0x23 无独立状态可读，侧音由配置记忆。              // 缺失项保留上次缓存值，避免闪烁
     pub fn refresh(&mut self) -> Result<(), TransportError> {        // 刷新方法
-        let connected = self.read_cmd(CMD_CONNECTION).unwrap_or(1) == 2; // 1=关机 2=已连接
+        let cmds = [                                                // 五条只读命令按固定下标排列
+            CMD_CONNECTION,                                         // 0：连接状态 1=关机 2=已连接
+            CMD_BATTERY,                                            // 1：电量百分比
+            CMD_CHARGING,                                           // 2：充电状态
+            CMD_SLEEP_TIMER,                                        // 3：自动关机定时器
+            CMD_VOICE_PROMPTS,                                      // 4：语音提示开关
+        ];                                                          // 命令表结束
+        let vals = self.transport.query_batch(&cmds);               // 一次批量查询全部只读状态
+        let connected = vals[0].unwrap_or(1) == 2;                  // 首条失败按未连接保守处理
         self.state.connected = connected;                           // 写入连接态
-        if connected {                                              // 已连接才读耳机侧状态
-            if let Ok(v) = self.read_cmd(CMD_BATTERY) {              // 读电量
+        if connected {                                              // 已连接才采纳耳机侧状态
+            if let Some(v) = vals[1] {                              // 电量有效
                 self.state.battery_percent = v.min(100);            // 限幅 0..=100
             }                                                       // 判断结束
-            if let Ok(v) = self.read_cmd(CMD_CHARGING) {             // 读充电
+            if let Some(v) = vals[2] {                              // 充电有效
                 self.state.charging = v != 0;                       // 0=未充 1=充电中
             }                                                       // 判断结束
         } else {                                                    // 未连接
             self.state.charging = false;                            // 不显示充电态
         }                                                           // 分支结束
-        if let Ok(v) = self.read_cmd(CMD_SLEEP_TIMER) {              // 读定时器
+        if let Some(v) = vals[3] {                                  // 定时器有效
             self.state.sleep_timer = SleepTimer::from_hardware(v);  // 解码
         }                                                           // 判断结束
-        if let Ok(v) = self.read_cmd(CMD_VOICE_PROMPTS) {            // 读语音提示
+        if let Some(v) = vals[4] {                                  // 语音提示有效
             self.state.voice_prompts = v != 0;                      // 解码
         }                                                           // 判断结束
         Ok(())                                                      // 刷新完成
