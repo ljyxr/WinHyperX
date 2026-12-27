@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: GPL-2.0-or-later                      // 开源许可证声明
+// 前后端共享 DTO（Lean 类型定义，避免前端手写 JSON 字段出错）。             // 与 WinRazer api-types 同构
+
+use serde::{Deserialize, Serialize};                                // 序列化派生
+
+/// 耳机实时状态 DTO。                                                  // GET /api/status 返回
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct StatusDto {                                              // 状态结构
+    pub connected: bool,                                            // 已连接/已开机
+    pub battery_percent: u8,                                        // 电量百分比
+    pub charging: bool,                                             // 充电中
+    pub sleep_timer: u8,                                            // 自动关机分钟数（0/10/20/30）
+    pub sidetone: bool,                                             // 侧音开关
+    pub voice_prompts: bool,                                        // 语音提示开关
+    pub simulated: bool,                                            // 是否模拟模式
+    pub real_device: bool,                                          // 是否真机模式
+    pub model: String,                                              // 型号展示名
+    pub smart_state: String,                                        // 保留字段：连接态文案
+}                                                                   // 结构体结束
+
+/// 综合设置 DTO。                                                      // GET/PUT /api/settings
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SettingsDto {                                            // 设置结构
+    pub start_with_windows: bool,                                   // 开机启动
+    pub start_in_background: bool,                                  // 后台仅托盘
+    pub low_battery_alert_percent: u8,                              // 低电量提醒百分比（0 关闭）
+}                                                                   // 结构体结束
+
+/// 耳机端设置写入请求。                                                 // POST /api/headset
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HeadsetRequest {                                         // 请求结构
+    pub sleep_timer: Option<u8>,                                    // 自动关机分钟数
+    pub sidetone: Option<bool>,                                     // 侧音开关
+    pub voice_prompts: Option<bool>,                                // 语音提示开关
+}                                                                   // 结构体结束
+
+/// 均衡器设置 DTO。                                                     // GET/PUT /api/eq
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EqDto {                                                  // EQ 结构
+    pub enabled: bool,                                              // 是否启用
+    pub preamp_db: f32,                                             // 预放大 dB
+    pub gains_db: Vec<f32>,                                         // 10 段增益 dB
+    pub preset: String,                                             // 预设名称
+    #[serde(default)]                                               // 只读状态：PUT 请求可省略
+    pub apo_installed: bool,                                        // 是否检测到 Equalizer APO
+    #[serde(default)]                                               // 只读状态：PUT 请求可省略
+    pub apo_configured: bool,                                       // 是否已写入 Include 引导
+}                                                                   // 结构体结束
+
+/// 统一 API 包装（成功返回 data，失败返回 error 文案）。                    // 前端统一处理
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ApiResult<T> {                                           // 包装结构
+    pub ok: bool,                                                   // 是否成功
+    #[serde(skip_serializing_if = "Option::is_none")]                // 成功时省略错误字段
+    pub error: Option<String>,                                      // 错误信息
+    #[serde(skip_serializing_if = "Option::is_none")]                // 失败时省略数据字段
+    pub data: Option<T>,                                            // 业务数据
+}                                                                   // 结构体结束
+
+impl<T> ApiResult<T> {                                              // 构造辅助
+    pub fn ok(data: T) -> Self {                                    // 成功构造
+        Self { ok: true, error: None, data: Some(data) }             // 返回
+    }                                                               // ok 结束
+    pub fn err(msg: impl Into<String>) -> Self {                    // 失败构造
+        Self { ok: false, error: Some(msg.into()), data: None }      // 返回
+    }                                                               // err 结束
+}                                                                   // impl 结束
+
+/// 空响应体（用于只需表达成功/失败的写操作）。                              // 与 WinRazer Empty 同义
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Empty {}                                                 // 空结构

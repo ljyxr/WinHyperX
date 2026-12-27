@@ -1,0 +1,230 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1160" width="1600" height="1160" role="img" aria-labelledby="t d">
+  <title id="t">WinHyperX 运行原理图</title>
+  <desc id="d">Windows 11 单 EXE 桌面应用完整链路：编译期内嵌、原生窗口与 WebView2、Axum 本地 REST、31 字节 0x21 HID 协议、首次运行保护、Equalizer APO 10 段均衡器、托盘与 Win11 Toast 低电量提醒。</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b0d11"/>
+      <stop offset="1" stop-color="#151016"/>
+    </linearGradient>
+    <linearGradient id="hdr" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#2a1018"/>
+      <stop offset="1" stop-color="#0e1015"/>
+    </linearGradient>
+    <linearGradient id="card" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1d2028"/>
+      <stop offset="1" stop-color="#14171e"/>
+    </linearGradient>
+    <linearGradient id="red" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#e21836"/>
+      <stop offset="1" stop-color="#9c1026"/>
+    </linearGradient>
+    <filter id="sh" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="3" stdDeviation="6" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#e21836"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#3a9fe0"/>
+    </marker>
+    <marker id="arra" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#f5a623"/>
+    </marker>
+    <style>
+      text { font-family: "Microsoft YaHei", "Segoe UI", system-ui, sans-serif; }
+      .t1 { fill:#ecf0f1; font-size:28px; font-weight:700; }
+      .sub { fill:#8b929e; font-size:14px; }
+      .sec { fill:#e21836; font-size:15px; font-weight:700; letter-spacing:1px; }
+      .box { fill:url(#card); stroke:#2a2e37; stroke-width:1.2; }
+      .boxr { fill:url(#card); stroke:#e21836; stroke-width:1.5; }
+      .boxb { fill:url(#card); stroke:#3a9fe0; stroke-width:1.3; }
+      .boxa { fill:url(#card); stroke:#f5a623; stroke-width:1.3; }
+      .h { fill:#ecf0f1; font-size:15px; font-weight:700; }
+      .b { fill:#b6bec9; font-size:12.5px; }
+      .m { fill:#8b929e; font-size:11.5px; }
+      .code { fill:#ff8fa3; font-size:11.5px; font-family: Consolas, "Cascadia Mono", monospace; }
+      .codeb { fill:#7ec8f5; font-size:11.5px; font-family: Consolas, "Cascadia Mono", monospace; }
+      .codea { fill:#f7c46c; font-size:11.5px; font-family: Consolas, "Cascadia Mono", monospace; }
+      .lbl { fill:#ff6b85; font-size:11px; font-weight:700; }
+      .lblb { fill:#3a9fe0; font-size:11px; font-weight:700; }
+      .lbla { fill:#f5a623; font-size:11px; font-weight:700; }
+      .ln { stroke:#e21836; stroke-width:1.8; fill:none; }
+      .lnb { stroke:#3a9fe0; stroke-width:1.8; fill:none; }
+      .lna { stroke:#f5a623; stroke-width:1.8; fill:none; }
+      .dash { stroke:#5a6372; stroke-width:1.3; stroke-dasharray:5 4; fill:none; }
+    </style>
+  </defs>
+
+  <rect width="1600" height="1160" fill="url(#bg)"/>
+  <rect x="0" y="0" width="1600" height="88" fill="url(#hdr)"/>
+  <rect x="0" y="85" width="1600" height="3" fill="url(#red)"/>
+  <text x="40" y="44" class="t1">WinHyperX 运行原理图</text>
+  <text x="40" y="70" class="sub">HyperX Cloud Alpha Wireless · Windows 11 单 EXE 原生管理控制台 · 真机 HID 0x21 协议 · Equalizer APO 10 段 EQ · Win11 Toast</text>
+  <rect x="1350" y="24" width="210" height="40" rx="8" fill="url(#red)"/>
+  <text x="1455" y="50" text-anchor="middle" fill="#ffffff" font-size="15" font-weight="700">WinHyperX.exe</text>
+
+  <!-- ============ 区域 1：编译期与单 EXE ============ -->
+  <text x="40" y="128" class="sec">01 / 编译期资源嵌入与单文件产物</text>
+  <rect x="40" y="142" width="1520" height="132" rx="10" class="box" filter="url(#sh)"/>
+
+  <rect x="62" y="162" width="330" height="92" rx="8" class="boxr"/>
+  <text x="80" y="186" class="h">Leptos 0.6 CSR 前端（WASM）</text>
+  <text x="80" y="208" class="b">概述 / 电源与音频 / 均衡器 / 设置</text>
+  <text x="80" y="228" class="code">ui/dist → trunk build --release</text>
+  <text x="80" y="244" class="m">400px 固定宽 · HyperX 红 #E21836 · 官网透明耳机图</text>
+
+  <rect x="452" y="162" width="350" height="92" rx="8" class="boxr"/>
+  <text x="470" y="186" class="h">server/build.rs 编译期嵌入</text>
+  <text x="470" y="208" class="code">include_bytes! + gzip → ASSETS</text>
+  <text x="470" y="228" class="code">winres → hyperx_app.ico</text>
+  <text x="470" y="244" class="m">显式 cargo:rustc-link-arg=resource.o（保 ICO）</text>
+
+  <rect x="862" y="162" width="330" height="92" rx="8" class="boxr"/>
+  <text x="880" y="186" class="h">Axum 后端 + 共享 DTO</text>
+  <text x="880" y="208" class="b">api-types 纯 serde 结构</text>
+  <text x="880" y="228" class="code">hyperx-core / hyperx-server</text>
+  <text x="880" y="244" class="m">LTO + strip + panic=abort，低开销</text>
+
+  <rect x="1252" y="162" width="286" height="92" rx="8" class="boxa"/>
+  <text x="1270" y="186" class="h">dist-single/WinHyperX.exe</text>
+  <text x="1270" y="208" class="codea">UPX -9 --compress-resources=0</text>
+  <text x="1270" y="228" class="b">约 1.18 MB · 保留 HyperX ICO</text>
+  <text x="1270" y="244" class="m">单文件运行，无外部运行时</text>
+
+  <path class="ln" marker-end="url(#arr)" d="M392 208 L446 208"/>
+  <path class="ln" marker-end="url(#arr)" d="M802 208 L856 208"/>
+  <path class="lna" marker-end="url(#arra)" d="M1192 208 L1246 208"/>
+
+  <!-- ============ 区域 2：桌面 UI 与本地 REST ============ -->
+  <text x="40" y="316" class="sec">02 / 原生桌面窗口与本地 REST 服务</text>
+  <rect x="40" y="330" width="1520" height="176" rx="10" class="box" filter="url(#sh)"/>
+
+  <rect x="62" y="350" width="380" height="136" rx="8" class="boxr"/>
+  <text x="80" y="374" class="h">Win32 原生窗口（desktop.rs）</text>
+  <text x="80" y="396" class="b">固定 480×760 外框 · 隐藏最大化按钮</text>
+  <text x="80" y="416" class="b">标题栏同色 · 关闭按钮隐藏到托盘并释放 Chromium</text>
+  <text x="80" y="436" class="code">WebView2 按需创建 / 隐藏即释放</text>
+  <text x="80" y="456" class="m">后台 --tray-only 时 0 个 WebView2 进程</text>
+  <text x="80" y="472" class="m">双击托盘或右键「主界面」重建聚焦</text>
+
+  <rect x="502" y="350" width="440" height="136" rx="8" class="boxb"/>
+  <text x="520" y="374" class="h">Axum REST（127.0.0.1:8741）</text>
+  <text x="520" y="396" class="codeb">GET  /api/status       耳机缓存快照</text>
+  <text x="520" y="416" class="codeb">GET/PUT /api/settings  开机启动 / 后台 / 低电量阈值</text>
+  <text x="520" y="436" class="codeb">POST /api/headset      定时器 / 侧音 / 语音提示</text>
+  <text x="520" y="456" class="codeb">GET/PUT /api/eq        10 段 EQ + APO 状态</text>
+  <text x="520" y="472" class="codeb">POST /api/eq/configure 首次 APO 引导（UAC 一次）</text>
+
+  <rect x="1002" y="350" width="536" height="136" rx="8" class="box"/>
+  <text x="1020" y="374" class="h">共享状态与后台线程（main.rs）</text>
+  <text x="1020" y="396" class="b">AppState = controller + config + write_lock（串行化用户写入与刷新）</text>
+  <text x="1020" y="416" class="b">winhyperx-monitor：每 5 秒刷新缓存；重连延迟 2 秒恢复设置</text>
+  <text x="1020" y="436" class="b">winhyperx-battery-alert：每 2 秒检查缓存电量，单次提醒 + 60 秒防抖</text>
+  <text x="1020" y="456" class="code">刷新作用域独立释放锁 → 避免同线程重复加锁自死锁</text>
+  <text x="1020" y="472" class="m">重复启动检测端口占用 → 唤醒已有窗口后退出</text>
+
+  <path class="ln" marker-end="url(#arr)" d="M442 418 L496 418"/>
+  <text x="450" y="408" class="lbl">fetch</text>
+  <path class="lnb" marker-end="url(#arrb)" d="M942 418 L996 418"/>
+  <text x="948" y="408" class="lblb">Arc&lt;AppState&gt;</text>
+
+  <!-- ============ 区域 3：真机 HID 协议链路 ============ -->
+  <text x="40" y="548" class="sec">03 / 真机 HID 协议链路（hyperx-core）</text>
+  <rect x="40" y="562" width="1000" height="316" rx="10" class="box" filter="url(#sh)"/>
+
+  <rect x="62" y="582" width="290" height="276" rx="8" class="boxr"/>
+  <text x="80" y="606" class="h">HyperXController</text>
+  <text x="80" y="628" class="b">HeadsetSnapshot 缓存：</text>
+  <text x="80" y="648" class="code">connected / battery / charging</text>
+  <text x="80" y="666" class="code">sleep_timer / sidetone</text>
+  <text x="80" y="684" class="code">voice_prompts / model</text>
+  <text x="80" y="710" class="b">首次运行保护：</text>
+  <text x="80" y="730" class="m">headset_initialized = false 时</text>
+  <text x="80" y="748" class="m">仅反向同步硬件值，不覆盖设置</text>
+  <text x="80" y="774" class="b">用户显式写入后才置 true，</text>
+  <text x="80" y="792" class="m">启动与重连才 apply_saved 恢复</text>
+  <text x="80" y="826" class="code">refresh() 仅发 5 条只读命令</text>
+  <text x="80" y="844" class="m">已排除超时的 0x20 / 0x23</text>
+
+  <rect x="412" y="582" width="290" height="276" rx="8" class="boxb"/>
+  <text x="430" y="606" class="h">RealTransport / MockTransport</text>
+  <text x="430" y="628" class="b">统一 query / write / is_real 接口</text>
+  <text x="430" y="650" class="codeb">IO_TIMEOUT_MS = 1500</text>
+  <text x="430" y="668" class="codeb">ACK_WAIT_MS  = 120</text>
+  <text x="430" y="690" class="b">pending_ack 排空写 ACK，防止污染</text>
+  <text x="430" y="708" class="b">下一条查询响应</text>
+  <text x="430" y="734" class="b">--simulate 走 MockTransport，</text>
+  <text x="430" y="752" class="m">可复现电量/连接/低电量提醒</text>
+  <text x="430" y="778" class="h">报告格式（31 字节）</text>
+  <text x="430" y="800" class="codeb">21 BB &lt;cmd&gt; &lt;value&gt; ...</text>
+  <text x="430" y="822" class="b">实际通道：Interrupt In/Out</text>
+  <text x="430" y="842" class="m">feat=0，非 Feature Report</text>
+
+  <rect x="762" y="582" width="256" height="276" rx="8" class="boxb"/>
+  <text x="780" y="606" class="h">hidwin.rs（SetupAPI）</text>
+  <text x="780" y="628" class="codeb">VID_03F0 / PID_098D</text>
+  <text x="780" y="648" class="codeb">Usage FF43 / 0202</text>
+  <text x="780" y="668" class="codeb">MI_03 COL01 供应商集合</text>
+  <text x="780" y="694" class="b">零权限枚举能力 + 共享读写打开</text>
+  <text x="780" y="714" class="m">可与 NGENUITY / 系统音频共存</text>
+  <text x="780" y="740" class="b">重叠 IO 超时保护：</text>
+  <text x="780" y="760" class="codeb">FILE_FLAG_OVERLAPPED</text>
+  <text x="780" y="778" class="codeb">GetOverlappedResultEx</text>
+  <text x="780" y="796" class="codeb">CancelIoEx</text>
+  <text x="780" y="822" class="m">拔出接收器时后台线程不卡死</text>
+
+  <path class="ln" marker-end="url(#arr)" d="M352 720 L406 720"/>
+  <path class="lnb" marker-end="url(#arrb)" d="M702 720 L756 720"/>
+
+  <!-- 右侧：真机命令表 -->
+  <rect x="1060" y="562" width="500" height="316" rx="10" class="boxa" filter="url(#sh)"/>
+  <text x="1080" y="590" class="h">真机 0x21 命令表（已逐条实测）</text>
+  <text x="1080" y="616" class="codea">0x03 读 连接状态（0x02 已连接）</text>
+  <text x="1080" y="638" class="codea">0x0B 读 电量百分比（如 0x54 = 84%）</text>
+  <text x="1080" y="660" class="codea">0x0C 读 充电状态</text>
+  <text x="1080" y="682" class="codea">0x07 / 0x12 读 / 写 自动关机（0/10/20/30）</text>
+  <text x="1080" y="704" class="codea">0x09 / 0x13 读 / 写 语音提示开关</text>
+  <text x="1080" y="726" class="codea">0x10 / 0x11 写 侧音开关 / 等级 2</text>
+  <text x="1080" y="748" class="codea">0x22 写 ACK（非状态查询）</text>
+  <text x="1080" y="776" class="b">排除项：0x20 / 0x23 真机超时，无麦克风状态读</text>
+  <text x="1080" y="800" class="m">诊断 CLI：hyperx-core enumerate | diag | verify</text>
+  <text x="1080" y="820" class="m">　　　　　 sidetone | poll</text>
+  <text x="1080" y="848" class="lbla">证明：Cloud Alpha 2 Wireless (03F0:08BE / 64B)</text>
+  <text x="1080" y="866" class="m">协议不同，不可混用</text>
+
+  <path class="lnb" marker-end="url(#arrb)" d="M1018 720 L1054 720"/>
+
+  <!-- ============ 区域 4：EQ / 存储 / 托盘通知 ============ -->
+  <text x="40" y="918" class="sec">04 / 音频均衡、配置存储与任务栏通知</text>
+  <rect x="40" y="932" width="1520" height="196" rx="10" class="box" filter="url(#sh)"/>
+
+  <rect x="62" y="952" width="470" height="156" rx="8" class="boxa"/>
+  <text x="80" y="976" class="h">Equalizer APO 10 段 EQ（eq.rs）</text>
+  <text x="80" y="998" class="b">前端实时 SVG 曲线 + 5 预设 + 10 段 ±12 dB 滑块</text>
+  <text x="80" y="1020" class="codea">Preamp: -6.0 dB</text>
+  <text x="80" y="1040" class="codea">Filter n: ON PK Fc 31..16000 Hz Gain ... Q 1.41</text>
+  <text x="80" y="1062" class="m">首次引导写 Program Files\EqualizerAPO\config\config.txt</text>
+  <text x="80" y="1080" class="m">（UAC 一次、SW_HIDE 无命令行）；之后仅写用户 eq.txt</text>
+
+  <rect x="566" y="952" width="450" height="156" rx="8" class="box"/>
+  <text x="584" y="976" class="h">持久化与开机启动</text>
+  <text x="584" y="998" class="codeb">%APPDATA%\HyperXAlpha\config.json</text>
+  <text x="584" y="1018" class="codeb">%APPDATA%\HyperXAlpha\eq.txt</text>
+  <text x="584" y="1038" class="codeb">%APPDATA%\HyperXAlpha\winhyperx.log</text>
+  <text x="584" y="1062" class="m">配置原子写（tmp + rename）；与 WinRazer 完全隔离</text>
+  <text x="584" y="1080" class="m">HKCU\...\Run\WinHyperX = "&lt;exe&gt;" --tray-only</text>
+
+  <rect x="1050" y="952" width="488" height="156" rx="8" class="boxr"/>
+  <text x="1068" y="976" class="h">托盘与 Win11 Toast（tray.rs）</text>
+  <text x="1068" y="998" class="b">HyperX 官网图派生托盘图标 · 双击 / 右键「主界面」「退出」</text>
+  <text x="1068" y="1020" class="b">每 2 秒刷新悬浮提示，低电量追加「(低电量)」</text>
+  <text x="1068" y="1042" class="code">CreateToastNotifierWithId("WinHyperX")</text>
+  <text x="1068" y="1062" class="m">ToastText02 XML；Win11 静默丢弃旧式 NIF_INFO 气泡</text>
+  <text x="1068" y="1080" class="m">阈值 0% 关闭，默认 20%，单次提醒 + 60 秒防抖</text>
+
+  <path class="lna" marker-end="url(#arra)" d="M532 1030 L560 1030"/>
+  <path class="ln" marker-end="url(#arr)" d="M1016 1030 L1044 1030"/>
+
+  <text x="40" y="1146" class="m">WinHyperX · GPL-2.0-or-later · 产品图与标志版权归 HyperX 所有 · 仅用于本地设备管理展示</text>
+</svg>

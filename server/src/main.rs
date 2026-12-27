@@ -1,0 +1,559 @@
+// SPDX-License-Identifier: GPL-2.0-or-later                      // 开源许可证声明
+// WinHyperX 服务端入口：Axum 本地 REST + 原生 WebView2 窗口 + 托盘 + Win11 Toast 低电量提醒。 // 全功能单 EXE，不依赖外部运行时
+
+mod desktop;                                                        // 原生窗口（WebView2 按需创建）
+mod embedded;                                                       // 编译期内嵌静态资源服务
+mod eq;                                                             // Equalizer APO 集成
+mod tray;                                                           // 托盘图标、菜单与 Toast
+
+use axum::{                                                         // Axum HTTP 框架
+    extract::State,                                                 // 共享状态提取器
+    routing::{get, post},                                           // 路由处理器
+    Json, Router,                                                   // JSON 提取器与路由器
+};
+use clap::Parser;                                                   // 命令行解析
+use hyperx_api_types::{ApiResult, Empty, EqDto, HeadsetRequest, SettingsDto, StatusDto}; // 共享 DTO
+use hyperx_core::config::{Config, EQ_BANDS};                        // 配置类型
+use hyperx_core::controller::{HeadsetSnapshot, HyperXController};   // 耳机高层控制器
+use hyperx_core::protocol::SleepTimer;                              // 定时器枚举
+use hyperx_core::transport::{MockTransport, RealTransport};        // 传输层
+use std::sync::atomic::{AtomicBool, Ordering};                      // 原子退出标志
+use std::sync::{Arc, Mutex};                                        // 共享状态锁
+use std::time::{Duration, Instant};                                 // 时长与时间点
+use tower_http::cors::{Any, CorsLayer};                             // 本地 CORS（WebView2 同源，按需放开）
+
+/// 命令行参数。                                                       // 支持模拟模式、后台启动与 APO 提权配置
+#[derive(Parser, Debug)]
+#[command(name = "WinHyperX", about = "HyperX Cloud Alpha Wireless desktop console")]
+struct Args {                                                       // 参数结构
+    /// 使用模拟耳机（无真机时验证 UI）                                  // 不读写 HID
+    #[arg(long)]
+    simulate: bool,                                                 // 模拟模式
+    /// 不自动打开浏览器（兼容旧脚本）                                    // 本应用使用原生窗口
+    #[arg(long)]
+    no_browser: bool,                                               // 兼容参数
+    /// 不创建托盘图标（仅 REST 调试）                                   // 用于自动化测试
+    #[arg(long)]
+    no_tray: bool,                                                  // 禁用托盘
+    /// 仅后台托盘启动，不显示主窗口                                      // 开机自启用
+    #[arg(long)]
+    tray_only: bool,                                                // 后台模式
+    /// 本地 REST 监听端口                                              // 默认 8741（与 WinRazer 8731 区分）
+    #[arg(long, default_value_t = 8741)]
+    port: u16,                                                      // 端口
+    /// 提权子命令：写入 Equalizer APO 顶层 Include 引导                 // 由 elevate_once 启动
+    #[arg(long)]
+    configure_apo: bool,                                            // APO 首次配置
+}                                                                   // 结构体结束
+
+/// 控制器枚举：统一真机与模拟两种实现。                                   // 与 WinRazer 的 Controller 枚举同构
+enum Controller {                                                   // 控制器分支
+    Real(HyperXController<RealTransport>),                          // 真机 HID
+    Mock(HyperXController<MockTransport>),                          // 模拟设备
+}                                                                   // 枚举结束
+
+impl Controller {                                                   // 统一方法
+    fn snapshot(&self) -> HeadsetSnapshot {                         // 取得快照
+        match self {                                                // 分支
+            Self::Real(c) => c.snapshot(),                          // 真机
+            Self::Mock(c) => c.snapshot(),                          // 模拟
+        }                                                           // match 结束
+    }                                                               // snapshot 结束
+
+    fn refresh(&mut self) -> Result<(), String> {                   // 刷新状态
+        match self {                                                // 分支
+            Self::Real(c) => c.refresh().map_err(|e| e.to_string()), // 真机
+            Self::Mock(c) => c.refresh().map_err(|e| e.to_string()), // 模拟
+        }                                                           // match 结束
+    }                                                               // refresh 结束
+
+    fn set_sleep_timer(&mut self, t: SleepTimer) -> Result<SleepTimer, String> { // 设置定时器
+        match self {                                                // 分支
+            Self::Real(c) => c.set_sleep_timer(t).map_err(|e| e.to_string()), // 真机
+            Self::Mock(c) => c.set_sleep_timer(t).map_err(|e| e.to_string()), // 模拟
+        }                                                           // match 结束
+    }                                                               // set_sleep_timer 结束
+
+    fn set_sidetone(&mut self, on: bool) -> Result<bool, String> {  // 设置侧音
+        match self {                                                // 分支
+            Self::Real(c) => c.set_sidetone(on).map_err(|e| e.to_string()), // 真机
+            Self::Mock(c) => c.set_sidetone(on).map_err(|e| e.to_string()), // 模拟
+        }                                                           // match 结束
+    }                                                               // set_sidetone 结束
+
+    fn set_voice_prompts(&mut self, on: bool) -> Result<bool, String> { // 设置语音提示
+        match self {                                                // 分支
+            Self::Real(c) => c.set_voice_prompts(on).map_err(|e| e.to_string()), // 真机
+            Self::Mock(c) => c.set_voice_prompts(on).map_err(|e| e.to_string()), // 模拟
+        }                                                           // match 结束
+    }                                                               // set_voice_prompts 结束
+
+    fn apply_saved(&mut self, cfg: &Config) {                       // 重连后恢复已保存设置
+        let hs = &cfg.headset;                                      // 取出耳机设置
+        match self {                                                // 分支
+            Self::Real(c) => c.apply_saved(hs.sleep_timer, hs.sidetone, hs.voice_prompts), // 真机
+            Self::Mock(c) => c.apply_saved(hs.sleep_timer, hs.sidetone, hs.voice_prompts), // 模拟
+        }                                                           // match 结束
+    }                                                               // apply_saved 结束
+}                                                                   // impl 结束
+
+/// 全局应用状态。                                                      // 由 Axum 线程、监听线程、托盘线程共享
+pub struct AppState {                                               // 状态结构
+    pub(crate) controller: Mutex<Controller>,                       // 耳机控制器
+    pub config: Mutex<Config>,                                      // 全局配置
+    pub write_lock: Mutex<()>,                                      // 串行化用户写入与监听刷新
+    pub simulated: bool,                                            // 是否模拟模式
+}                                                                   // 结构体结束
+
+impl AppState {                                                     // 状态辅助
+    /// 保存配置到磁盘。                                                // 供各写端点调用
+    pub fn persist(&self) {                                         // 保存函数
+        if let Err(e) = self.config.lock().unwrap().save() {        // 序列化并原子写
+            log::warn!("Persist config failed: {e}");               // 记录失败
+        }                                                           // 判断结束
+    }                                                               // persist 结束
+}                                                                   // impl 结束
+
+/// 构建 GET /api/status 的响应 DTO。                                   // 由主流程与托盘共用，保证文案一致
+pub fn build_status(state: &AppState) -> StatusDto {                 // 构建函数
+    let snap = state.controller.lock().unwrap().snapshot();         // 取得缓存快照
+    StatusDto {                                                     // 填充 DTO
+        connected: snap.connected,                                  // 连接态
+        battery_percent: snap.battery_percent,                      // 电量
+        charging: snap.charging,                                    // 充电态
+        sleep_timer: snap.sleep_timer.to_hardware(),                // 定时器分钟数
+        sidetone: snap.sidetone,                                    // 侧音开关
+        voice_prompts: snap.voice_prompts,                          // 语音提示
+        simulated: !snap.real_device,                               // 模拟模式标记
+        real_device: snap.real_device,                              // 真机标记
+        model: snap.model,                                          // 型号文案
+        smart_state: if snap.connected { "Connected".into() } else { "Disconnected".into() }, // 连接文案
+    }                                                               // 返回
+}                                                                   // build_status 结束
+
+fn main() {                                                         // 入口
+    let args = Args::parse();                                       // 解析参数
+    init_logger();                                                  // 初始化极简文件日志
+    if args.configure_apo {                                         // 提权配置的静默子命令
+        match eq::try_write_bootstrap() {                           // 尝试写入引导段
+            Ok(true) => log::info!("Equalizer APO bootstrap configured"), // 成功
+            Ok(false) => log::warn!("Still no permission to configure Equalizer APO"), // 仍无权限
+            Err(e) => log::warn!("Equalizer APO bootstrap failed: {e}"), // 失败
+        }                                                           // 判断结束
+        return;                                                     // 子命令执行完即退出
+    }                                                               // 判断结束
+
+    let config = Config::load();                                    // 加载持久化配置
+    let controller = match if args.simulate {                       // 选择传输实现
+        Ok(Some(Controller::Mock(HyperXController::new(MockTransport::default())))) // 模拟
+    } else {                                                        // 真机
+        RealTransport::open().map(|opt| opt.map(|t| Controller::Real(HyperXController::new(t)))) // 真机 HID
+    } {                                                             // 结果处理
+        Ok(Some(c)) => c,                                           // 打开成功
+        Ok(None) => {                                               // 未插入接收器：以模拟模式继续，保证 UI 可浏览
+            log::warn!("HyperX receiver not found; running in simulation mode"); // 记录警告
+            Controller::Mock(HyperXController::new(MockTransport::default())) // 回退模拟
+        }                                                           // 未找到分支
+        Err(e) => {                                                 // HID 打开错误
+            log::error!("HID open failed ({e}); running in simulation mode"); // 记录错误
+            Controller::Mock(HyperXController::new(MockTransport::default())) // 回退模拟
+        }                                                           // 错误分支
+    };                                                              // 控制器确定
+
+    let state = Arc::new(AppState {                                 // 构造共享状态
+        controller: Mutex::new(controller),                         // 控制器
+        config: Mutex::new(config.clone()),                         // 配置
+        write_lock: Mutex::new(()),                                 // 写锁
+        simulated: args.simulate,                                   // 命令行模拟标记
+    });                                                             // Arc 包装
+
+    // 启动时立即刷新一次；仅当用户此前显式修改过耳机设置时才覆盖硬件，          // 避免首次运行擅自改动用户耳机的定时器/侧音/语音提示
+    {                                                               // 作用域
+        let _g = state.write_lock.lock().unwrap();                  // 持有写锁
+        let mut ctrl = state.controller.lock().unwrap();            // 控制器锁
+        let _ = ctrl.refresh();                                     // 首次刷新
+        let snap = ctrl.snapshot();                                 // 取得硬件当前值
+        let mut cfg = state.config.lock().unwrap();                 // 配置写锁
+        if snap.connected {                                         // 耳机已连接
+            if cfg.headset_initialized {                            // 用户已保存过设置
+                ctrl.apply_saved(&cfg);                             // 恢复定时器/侧音/语音提示
+                let _ = ctrl.refresh();                             // 恢复后再刷新缓存
+            } else {                                                // 首次运行：以硬件为准反向同步配置
+                cfg.headset.sleep_timer = snap.sleep_timer;         // 记录当前定时器
+                cfg.headset.voice_prompts = snap.voice_prompts;     // 记录当前语音提示
+            }                                                       // 分支结束
+        }                                                           // 判断结束
+        drop(cfg);                                                  // 释放配置锁
+    }                                                               // 作用域结束
+    // 同步用户级 EQ 文件，使 Equalizer APO 与配置一致                     // 即使尚未配置引导也先写用户文件
+    let cfg_snapshot = state.config.lock().unwrap().clone();        // 复制配置用于写文件
+    let _ = eq::save_eq(&cfg_snapshot);                             // 写 eq.txt
+    state.persist();                                                // 落盘首次硬件同步结果
+
+    let shutdown = Arc::new(AtomicBool::new(false));                // 全局退出标志
+    let url = format!("http://127.0.0.1:{}/", args.port);           // 本地 UI 地址
+    spawn_monitor_thread(Arc::clone(&state));                       // 电量/连接监听线程
+    spawn_battery_alert_thread(Arc::clone(&state), Arc::clone(&shutdown)); // 低电量 Toast 提醒线程
+
+    let app = build_router(Arc::clone(&state));                     // 构造 Axum 路由
+    let addr = format!("127.0.0.1:{}", args.port);                  // 监听地址
+    let listener = match std::net::TcpListener::bind(&addr) {       // 先同步绑定以检测单实例
+        Ok(l) => l,                                                 // 成功
+        Err(_) => {                                                 // 端口已占用：已有实例在运行
+            desktop::show_existing();                               // 唤醒已有窗口
+            log::info!("WinHyperX already running; focusing existing window"); // 记录
+            return;                                                 // 退出本进程
+        }                                                           // 失败分支
+    };                                                              // 绑定结束
+    drop(listener);                                                 // 立即释放，交由 Axum 接管
+
+    let _server_state = Arc::clone(&state);                         // 保留状态引用供服务生命周期
+    let server_shutdown = Arc::clone(&shutdown);                    // 服务线程使用的退出标志
+    std::thread::Builder::new().name("winhyperx-api".into()).spawn(move || { // 启动后端线程
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime"); // Tokio 运行时
+        rt.block_on(async move {                                    // 异步服务主循环
+            let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind API port"); // 绑定端口
+            let res = axum::serve(listener, app).await;             // 服务直到退出
+            log::warn!("API serve exited: {res:?}");                // 记录异常退出
+            server_shutdown.store(true, Ordering::Relaxed);         // 标记服务端结束
+        });                                                         // block_on 结束
+    }).expect("spawn API thread");                                  // 线程启动
+
+    if !args.no_tray {                                              // 创建托盘图标与菜单
+        tray::spawn(url.clone(), Arc::clone(&state), Arc::clone(&shutdown)).expect("spawn tray"); // 托盘线程
+    }                                                               // 判断结束
+
+    let background = args.tray_only || state.config.lock().unwrap().start_in_background; // 是否仅托盘启动
+    if let Err(e) = desktop::run(&url, "WinHyperX", !background, shutdown.clone()) { // 原生 UI 线程
+        log::error!("Desktop window failed: {e}");                  // 记录错误
+    }                                                               // 窗口运行结束
+    log::info!("WinHyperX exited");                                 // 退出日志
+}                                                                   // main 结束
+
+/// 构造 Axum 路由表。                                                  // 包含状态、设置、耳机控制、EQ 与内嵌静态资源
+fn build_router(state: Arc<AppState>) -> Router {                    // 路由构造
+    Router::new()                                                   // 空路由
+        .route("/api/status", get(api_status))                      // 耳机实时状态
+        .route("/api/settings", get(api_get_settings).put(api_put_settings)) // 全局设置
+        .route("/api/headset", post(api_headset))                   // 耳机端硬件设置
+        .route("/api/eq", get(api_get_eq).put(api_put_eq))          // EQ 设置
+        .route("/api/eq/configure", post(api_configure_eq))         // 首次提权配置 APO
+        .route("/api/refresh", post(api_refresh))                   // 立即刷新状态
+        .route("/api/sim/battery", post(api_sim_battery))           // 模拟电量（仅模拟模式）
+        .fallback(embedded::serve_asset)                            // 其余路径走内嵌静态资源
+        .layer(CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any)) // 本地允许跨域
+        .with_state(state)                                          // 注入共享状态
+}                                                                   // build_router 结束
+
+/// GET /api/status                                                   // 返回耳机缓存快照
+async fn api_status(State(state): State<Arc<AppState>>) -> Json<StatusDto> { // 处理器
+    log::debug!("api_status enter");                                  // 诊断入口
+    let dto = build_status(&state);                                  // 构建 DTO
+    log::debug!("api_status leave");                                  // 诊断出口
+    Json(dto)                                                        // 返回 DTO
+}                                                                   // api_status 结束
+
+/// GET /api/settings                                                 // 返回全局设置
+async fn api_get_settings(State(state): State<Arc<AppState>>) -> Json<SettingsDto> { // 处理器
+    let cfg = state.config.lock().unwrap();                         // 读取配置
+    Json(SettingsDto {                                              // 构造 DTO
+        start_with_windows: cfg.start_with_windows,                 // 开机启动
+        start_in_background: cfg.start_in_background,               // 后台托盘
+        low_battery_alert_percent: cfg.low_battery_alert_percent,   // 低电量阈值
+    })                                                              // 返回
+}                                                                   // api_get_settings 结束
+
+/// PUT /api/settings                                                 // 更新开机启动、后台启动与低电量阈值
+async fn api_put_settings(                                          // 处理器
+    State(state): State<Arc<AppState>>,                             // 共享状态
+    Json(dto): Json<SettingsDto>,                                   // 请求体
+) -> Json<ApiResult<Empty>> {                                       // 统一响应
+    let mut cfg = state.config.lock().unwrap();                     // 配置写锁
+    cfg.start_in_background = dto.start_in_background;              // 后台启动
+    cfg.low_battery_alert_percent = dto.low_battery_alert_percent.min(100); // 阈值限幅，0 关闭
+    if cfg.start_with_windows != dto.start_with_windows {           // 开机自启变化时才同步注册表
+        if let Err(e) = startup::set_run_at_startup(dto.start_with_windows) { // 写 HKCU Run 键
+            return Json(ApiResult::err(format!("开机自启设置失败: {e}"))); // 返回错误
+        }                                                           // 判断结束
+        cfg.start_with_windows = dto.start_with_windows;            // 更新配置
+    }                                                               // 判断结束
+    drop(cfg);                                                      // 释放配置锁
+    state.persist();                                                // 落盘
+    Json(ApiResult::ok(Empty {}))                                   // 成功
+}                                                                   // api_put_settings 结束
+
+/// POST /api/headset                                                 // 写入耳机端设置并回读校验
+async fn api_headset(                                               // 处理器
+    State(state): State<Arc<AppState>>,                             // 共享状态
+    Json(req): Json<HeadsetRequest>,                                // 请求体
+) -> Json<ApiResult<StatusDto>> {                                   // 返回最新状态
+    let _g = state.write_lock.lock().unwrap();                      // 与监听线程串行
+    let mut ctrl = state.controller.lock().unwrap();                // 控制器写锁
+    let mut changed = false;                                        // 本轮是否成功写入过耳机设置
+    if let Some(timer) = req.sleep_timer {                          // 自动关机定时器
+        let t = SleepTimer::from_hardware(timer);                   // 解码
+        if let Err(e) = ctrl.set_sleep_timer(t) {                   // 写入硬件
+            return Json(ApiResult::err(format!("设置自动关机失败: {e}"))); // 返回错误
+        }                                                           // 判断结束
+        state.config.lock().unwrap().headset.sleep_timer = t;       // 保存用于重连恢复
+        changed = true;                                             // 标记已有用户显式写入
+    }                                                               // 判断结束
+    if let Some(on) = req.sidetone {                                // 侧音开关
+        if let Err(e) = ctrl.set_sidetone(on) {                     // 写入硬件
+            return Json(ApiResult::err(format!("设置侧音失败: {e}"))); // 返回错误
+        }                                                           // 判断结束
+        state.config.lock().unwrap().headset.sidetone = on;         // 保存
+        changed = true;                                             // 标记已有用户显式写入
+    }                                                               // 判断结束
+    if let Some(on) = req.voice_prompts {                           // 语音提示开关
+        if let Err(e) = ctrl.set_voice_prompts(on) {                // 写入硬件
+            return Json(ApiResult::err(format!("设置语音提示失败: {e}"))); // 返回错误
+        }                                                           // 判断结束
+        state.config.lock().unwrap().headset.voice_prompts = on;    // 保存
+        changed = true;                                             // 标记已有用户显式写入
+    }                                                               // 判断结束
+    drop(ctrl);                                                     // 释放控制器锁
+    if changed {                                                    // 仅成功写入后解除首次运行保护
+        state.config.lock().unwrap().headset_initialized = true;    // 后续启动/重连才恢复用户设置
+    }                                                               // 判断结束
+    drop(_g);                                                       // 释放写锁
+    state.persist();                                                // 落盘
+    Json(ApiResult::ok(build_status(&state)))                       // 返回最新状态
+}                                                                   // api_headset 结束
+
+/// GET /api/eq                                                       // 返回 10 段 EQ 与 APO 状态
+async fn api_get_eq(State(state): State<Arc<AppState>>) -> Json<EqDto> { // 处理器
+    let cfg = state.config.lock().unwrap();                         // 读取配置
+    Json(EqDto {                                                    // 构造 DTO
+        enabled: cfg.eq.enabled,                                    // 是否启用
+        preamp_db: cfg.eq.preamp_db,                                // 预放大
+        gains_db: cfg.eq.normalized_gains(),                        // 10 段增益
+        preset: cfg.eq.preset.clone(),                              // 预设名
+        apo_installed: eq::apo_installed(),                         // APO 是否安装
+        apo_configured: eq::apo_configured(),                       // 是否已引导配置
+    })                                                              // 返回
+}                                                                   // api_get_eq 结束
+
+/// PUT /api/eq                                                       // 保存 10 段 EQ 并即时刷新用户级 eq.txt
+async fn api_put_eq(                                                // 处理器
+    State(state): State<Arc<AppState>>,                             // 共享状态
+    Json(dto): Json<EqDto>,                                         // 请求体
+) -> Json<ApiResult<EqDto>> {                                       // 返回最新 EQ
+    {                                                               // 作用域
+        let mut cfg = state.config.lock().unwrap();                 // 配置写锁
+        cfg.eq.enabled = dto.enabled;                               // 启用开关
+        cfg.eq.preamp_db = dto.preamp_db.clamp(-30.0, 0.0);         // 预放大限幅
+        cfg.eq.gains_db = dto.gains_db.into_iter().take(EQ_BANDS).map(|g| g.clamp(-12.0, 12.0)).collect(); // 限幅
+        cfg.eq.gains_db.resize(EQ_BANDS, 0.0);                      // 补齐 10 段
+        cfg.eq.preset = dto.preset;                                 // 预设名
+        if let Err(e) = eq::save_eq(&cfg) {                         // 写用户级 eq.txt + config.json
+            return Json(ApiResult::err(format!("保存均衡器失败: {e}"))); // 返回错误
+        }                                                           // 判断结束
+    }                                                               // 释放配置锁
+    Json(ApiResult::ok(api_get_eq_inner(&state)))                   // 返回最新 EQ
+}                                                                   // api_put_eq 结束
+
+/// 构造 EQ DTO（供 PUT 响应复用）。                                      // 避免重复锁定代码
+fn api_get_eq_inner(state: &AppState) -> EqDto {                     // 辅助函数
+    let cfg = state.config.lock().unwrap();                         // 读取配置
+    EqDto {                                                         // 构造
+        enabled: cfg.eq.enabled,                                    // 启用
+        preamp_db: cfg.eq.preamp_db,                                // 预放大
+        gains_db: cfg.eq.normalized_gains(),                        // 增益
+        preset: cfg.eq.preset.clone(),                              // 预设
+        apo_installed: eq::apo_installed(),                         // APO 安装
+        apo_configured: eq::apo_configured(),                       // APO 已配置
+    }                                                               // 返回
+}                                                                   // api_get_eq_inner 结束
+
+/// POST /api/eq/configure                                            // 首次配置 Equalizer APO（尝试直接写，失败则提权一次）
+async fn api_configure_eq() -> Json<ApiResult<Empty>> {              // 处理器
+    match eq::try_write_bootstrap() {                               // 尝试直接追加引导段
+        Ok(true) => Json(ApiResult::ok(Empty {})),                  // 直接成功（已提权运行）
+        Ok(false) => match eq::elevate_once() {                     // 权限不足：请求 UAC 一次
+            Ok(()) => Json(ApiResult::ok(Empty {})),                // 已发起提权
+            Err(e) => Json(ApiResult::err(e)),                      // 用户取消或失败
+        },                                                          // 提权分支结束
+        Err(e) => Json(ApiResult::err(e)),                          // APO 未安装等错误
+    }                                                               // 判断结束
+}                                                                   // api_configure_eq 结束
+
+/// POST /api/refresh                                                 // 立即刷新耳机状态
+async fn api_refresh(State(state): State<Arc<AppState>>) -> Json<ApiResult<StatusDto>> { // 处理器
+    let _g = state.write_lock.lock().unwrap();                      // 串行化
+    let mut ctrl = state.controller.lock().unwrap();                // 控制器锁
+    let _ = ctrl.refresh();                                         // 刷新
+    drop(ctrl);                                                     // 释放
+    drop(_g);                                                       // 释放
+    Json(ApiResult::ok(build_status(&state)))                       // 返回
+}                                                                   // api_refresh 结束
+
+/// POST /api/sim/battery                                             // 仅模拟模式：设置模拟电量与充电态，便于验证低电量提醒
+async fn api_sim_battery(                                           // 处理器
+    State(state): State<Arc<AppState>>,                             // 共享状态
+    Json(req): Json<serde_json::Value>,                             // 原始 JSON（battery_raw / charging）
+) -> Json<ApiResult<StatusDto>> {                                   // 响应
+    let mut ctrl = state.controller.lock().unwrap();                // 控制器锁
+    if let Controller::Mock(c) = &mut *ctrl {                       // 仅模拟模式允许
+        if let Some(v) = req.get("battery_raw").and_then(|v| v.as_u64()) { // 电量原始值
+            c.transport_mut().battery_percent = v.min(100) as u8;   // 限幅
+        }                                                           // 判断结束
+        if let Some(v) = req.get("charging").and_then(|v| v.as_bool()) { // 充电态
+            c.transport_mut().charging = v;                         // 设置
+        }                                                           // 判断结束
+        if let Some(v) = req.get("connected").and_then(|v| v.as_bool()) { // 连接态
+            c.transport_mut().connected = v;                        // 设置
+        }                                                           // 判断结束
+        let _ = c.refresh();                                        // 同步快照
+        drop(ctrl);                                                 // 释放锁
+        return Json(ApiResult::ok(build_status(&state)));           // 返回状态
+    }                                                               // 模拟分支结束
+    drop(ctrl);                                                     // 释放锁
+    Json(ApiResult::err("仅模拟模式支持此接口"))                       // 真机拒绝
+}                                                                   // api_sim_battery 结束
+
+/// 耳机状态监听线程：每 5 秒刷新电量/充电，每 60 秒全量同步；                 // 检测重连后延迟 2 秒恢复用户设置
+fn spawn_monitor_thread(state: Arc<AppState>) {                     // 启动函数
+    std::thread::Builder::new().name("winhyperx-monitor".into()).spawn(move || { // 命名线程
+        let mut tick = 0usize;                                      // 循环计数
+        let mut was_connected = state.controller.lock().unwrap().snapshot().connected; // 上次连接态
+        loop {                                                      // 常驻循环
+            std::thread::sleep(Duration::from_secs(5));             // 5 秒一次，低开销
+            tick += 1;                                              // 计数加一
+            // 刷新作用域：写锁与控制器锁在块结束时必然释放，避免同线程重复加锁自死锁 // 关键修复
+            let connected = {                                       // 独立作用域
+                let _g = state.write_lock.lock().unwrap();          // 与用户写入串行
+                let mut ctrl = state.controller.lock().unwrap();    // 控制器锁
+                let _ = ctrl.refresh();                             // 刷新缓存（只读命令已排除无响应项）
+                ctrl.snapshot().connected                           // 取出当前连接态
+            };                                                      // 锁在此处释放
+            if connected && !was_connected {                        // 检测到新连接/开机
+                let cfg = state.config.lock().unwrap().clone();     // 复制配置避免持锁睡眠
+                if cfg.headset_initialized {                        // 仅用户显式改过设置才自动恢复
+                    log::info!("Headset connected; restoring saved settings after 2s"); // 记录
+                    std::thread::sleep(Duration::from_secs(2));     // 等待固件初始化完成（社区踩坑点）
+                    let _g2 = state.write_lock.lock().unwrap();     // 重新获取锁
+                    let mut ctrl2 = state.controller.lock().unwrap(); // 重新获取控制器
+                    ctrl2.apply_saved(&cfg);                        // 恢复定时器/侧音/语音提示
+                    let _ = ctrl2.refresh();                        // 同步缓存
+                } else {                                            // 首次运行：以硬件当前值为准同步配置
+                    log::info!("Headset connected; adopting hardware settings without overwrite"); // 记录
+                    let snap = {                                    // 独立作用域取快照
+                        state.controller.lock().unwrap().snapshot() // 读取硬件快照
+                    };                                              // 释放控制器锁
+                    let mut c = state.config.lock().unwrap();       // 配置写锁
+                    c.headset.sleep_timer = snap.sleep_timer;       // 同步定时器
+                    c.headset.voice_prompts = snap.voice_prompts;   // 同步语音提示
+                    drop(c);                                        // 释放
+                    state.persist();                                // 落盘
+                }                                                   // 分支结束
+            } else if tick % 12 == 0 {                              // 每 60 秒全量持久化一次缓存状态
+                let snap = {                                        // 独立作用域取快照
+                    state.controller.lock().unwrap().snapshot()     // 取得快照
+                };                                                  // 释放控制器锁
+                let mut cfg = state.config.lock().unwrap();         // 配置锁
+                cfg.headset.sleep_timer = snap.sleep_timer;         // 同步用户可能从耳机物理按键改过的定时器
+                cfg.headset.voice_prompts = snap.voice_prompts;     // 同步语音提示
+                drop(cfg);                                          // 释放
+                state.persist();                                    // 落盘
+            }                                                       // 分支结束
+            was_connected = connected;                              // 更新连接态（无需再次加锁）
+        }                                                           // 循环结束
+    }).expect("spawn monitor thread");                              // 启动
+}                                                                   // spawn_monitor_thread 结束
+
+/// 低电量提醒线程：读取缓存电量与阈值，命中时弹 win11 Toast。                  // 不增加 HID 读取次数；单次提醒 + 60 秒防抖
+fn spawn_battery_alert_thread(state: Arc<AppState>, shutdown: Arc<AtomicBool>) { // 启动函数
+    std::thread::Builder::new().name("winhyperx-battery-alert".into()).spawn(move || { // 命名线程
+        let mut alert_active = false;                               // 本轮低电量是否已提醒
+        let mut last_alert = Instant::now() - Duration::from_secs(3600); // 首次可立即提醒
+        while !shutdown.load(Ordering::Relaxed) {                   // 主循环
+            std::thread::sleep(Duration::from_secs(2));             // 每 2 秒检查一次缓存
+            let snap = state.controller.lock().unwrap().snapshot(); // 读取缓存快照
+            let threshold = state.config.lock().unwrap().low_battery_alert_percent; // 阈值
+            let is_low = threshold > 0 && snap.connected && !snap.charging // 已连接、未充电且电量不高于阈值
+                && snap.battery_percent <= threshold;               // 低电量判定
+            if !is_low {                                            // 未命中：充电或回升后重新武装
+                alert_active = false;                               // 重置本轮标记
+                continue;                                           // 继续下一轮
+            }                                                       // 判断结束
+            if !alert_active && last_alert.elapsed() >= Duration::from_secs(60) { // 本轮未提醒且过冷却
+                alert_active = true;                                // 标记已提醒
+                last_alert = Instant::now();                        // 记录时刻
+                let body = format!("{} 当前电量 {}%，低于提醒阈值 {}%，请及时充电。", // 正文
+                    snap.model, snap.battery_percent, threshold);   // 设备名/电量/阈值
+                log::info!("Low battery detected: {body}");         // 写日志便于验证
+                tray::show_low_battery_balloon("WinHyperX 低电量提醒", &body); // 弹出任务栏 Toast
+            }                                                       // 提醒判断结束
+        }                                                           // 循环结束
+    }).expect("spawn battery alert thread");                       // 启动
+}                                                                   // spawn_battery_alert_thread 结束
+
+/// 极简文件日志器：仅写 %APPDATA%\HyperXAlpha\winhyperx.log，不依赖 env_logger 减小单 EXE。 // 与 WinRazer 同策略
+fn init_logger() {                                                  // 初始化函数
+    let dir = Config::path().parent().map(std::path::Path::to_path_buf).unwrap_or_else(std::env::temp_dir); // 日志目录
+    let _ = std::fs::create_dir_all(&dir);                          // 确保目录存在
+    let log_path = dir.join("winhyperx.log");                       // 日志文件路径
+    let _ = log::set_boxed_logger(Box::new(FileLogger(log_path)));  // 注册全局 logger
+    log::set_max_level(log::LevelFilter::Info);                     // 记录 Info 及以上
+}                                                                   // init_logger 结束
+
+struct FileLogger(std::path::PathBuf);                              // 文件日志器
+
+impl log::Log for FileLogger {                                      // Log trait 实现
+    fn enabled(&self, _: &log::Metadata) -> bool { true }           // 全部级别允许
+    fn log(&self, record: &log::Record) {                           // 写一行日志
+        let line = format!("{} [{}] {}\n",                          // 行格式
+            chrono_local_time(), record.level(), record.args());    // 时间/级别/内容
+        use std::io::Write;                                         // Write trait
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&self.0) { // 追加打开
+            let _ = f.write_all(line.as_bytes());                   // 写入
+        }                                                           // 打开判断结束
+    }                                                               // log 结束
+    fn flush(&self) {}                                              // 无需缓冲
+}                                                                   // impl 结束
+
+/// 本地时间字符串（HH:MM:SS，避免引入 chrono 依赖）。                     // 用于日志行首
+fn chrono_local_time() -> String {                                  // 时间函数
+    use windows::Win32::System::SystemInformation::GetLocalTime;    // Win32 本地时间 API
+    let st = unsafe { GetLocalTime() };                             // 直接返回 SYSTEMTIME
+    format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond)  // 格式化
+}                                                                   // chrono_local_time 结束
+
+/// 开机启动（HKCU\Software\Microsoft\Windows\CurrentVersion\Run）。         // 仅写当前用户，无需管理员
+mod startup {                                                       // 自启模块
+    use windows::core::PCWSTR;                                      // 宽字符指针
+    use windows::Win32::{
+        Foundation::{ERROR_FILE_NOT_FOUND, WIN32_ERROR},            // 错误码
+        System::Registry::{                                         // 注册表 API
+            RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
+            HKEY, HKEY_CURRENT_USER, KEY_ALL_ACCESS, REG_SZ,
+        },
+    };                                                              // 引入结束
+
+    const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run"; // 自启键路径
+    const APP_NAME: &str = "WinHyperX";                             // 注册表项名
+
+    /// 设置或取消开机启动。                                              // 值为带引号的 EXE 路径，并附 --tray-only
+    pub fn set_run_at_startup(enable: bool) -> Result<(), String> {  // 设置函数
+        let mut key = HKEY::default();                              // 注册表句柄
+        let name: Vec<u16> = RUN_KEY.encode_utf16().chain(std::iter::once(0)).collect(); // 键路径
+        let opened = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(name.as_ptr()), None, KEY_ALL_ACCESS, &mut key) }; // 打开
+        if opened != WIN32_ERROR(0) { return Err(format!("打开自启注册表项失败: {}", opened.0)); } // 失败返回
+        let app: Vec<u16> = APP_NAME.encode_utf16().chain(std::iter::once(0)).collect(); // 值名
+        let result = if enable {                                    // 启用自启
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?; // 当前 EXE
+            let value = format!("\"{}\" --tray-only", exe.display()); // 带参数命令
+            let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect(); // 转 UTF-16
+            let bytes: Vec<u8> = wide.iter().flat_map(|u| u.to_le_bytes()).collect(); // UTF-16LE 字节流
+            let rc = unsafe { RegSetValueExW(key, PCWSTR(app.as_ptr()), None, REG_SZ, Some(&bytes)) }; // 写值
+            if rc == WIN32_ERROR(0) { Ok(()) } else { Err(format!("写入自启项失败: {}", rc.0)) } // 结果转换
+        } else {                                                    // 关闭自启
+            let rc = unsafe { RegDeleteValueW(key, PCWSTR(app.as_ptr())) }; // 删除值
+            if rc == WIN32_ERROR(0) || rc == ERROR_FILE_NOT_FOUND { Ok(()) } // 不存在视为成功
+            else { Err(format!("删除自启项失败: {}", rc.0)) }        // 其余错误
+        };                                                          // 分支结束
+        unsafe { let _ = RegCloseKey(key); }                        // 关闭句柄
+        result                                                      // 返回结果
+    }                                                               // set_run_at_startup 结束
+}                                                                   // startup 模块结束

@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>WinHyperX - Cloud Alpha Wireless</title>
+    <link rel="icon" type="image/png" href="/hyperx-icon.png" />
+    <link rel="stylesheet" href="/style-12c427963173552a.css" integrity="sha384-TkNU1e5dnCnmfz6Zxv+eJDM5k9tZncW62jMi/ZnPJtwsWN+FsHEM/GZYJS4KcsC+"/>
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+  <link rel="modulepreload" href="/hyperx-ui-a48e9392abc1aaa9.js" crossorigin="anonymous" integrity="sha384-4AjEoifEa/nN688kPc3m3xu2SNF143MvFQ4WxGQTV1YUIhpJs3ptNQCQesgk1ksi"><link rel="preload" href="/hyperx-ui-345101e56051ac47_bg.wasm" crossorigin="anonymous" integrity="sha384-6J6uCLCk31V6VLjhTkmdTU68OZlFh+zqQO4WOkZnAcAcgIZBlepv60XS0OxZiqxh" as="fetch" type="application/wasm"></head>
+  <body>
+<script type="module">
+import init, * as bindings from '/hyperx-ui-a48e9392abc1aaa9.js';
+
+const wasm = await init({ module_or_path: '/hyperx-ui-345101e56051ac47_bg.wasm' });
+
+
+window.wasmBindings = bindings;
+
+
+dispatchEvent(new CustomEvent("TrunkApplicationStarted", {detail: {wasm}}));
+
+</script></body>
+</html>

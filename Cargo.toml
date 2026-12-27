@@ -1,0 +1,18 @@
+# WinHyperX 工作区配置：HyperX Cloud Alpha Wireless 的 Windows 11 本地管理软件
+[workspace]
+resolver = "1"
+members = ["hyperx-core", "api-types", "server", "ui"]
+
+# 所有子 crate 共享的包元数据
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+
+# 发布构建：最小体积 + 全程 LTO + 单代码生成单元 + 去除符号
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
