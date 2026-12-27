@@ -21,15 +21,21 @@
     
     
     
-  <link rel="modulepreload" href="/hyperx-ui-489a3a1684c95da0.js" crossorigin="anonymous" integrity="sha384-y4SRal7EuZSd90Y6UDZyNKQ1H9Qnkc9K7146q+iP2S3ExjsmxbCdrbIwazg/oRwC"><link rel="preload" href="/hyperx-ui-8db8da5ceb0da009_bg.wasm" crossorigin="anonymous" integrity="sha384-Uos3GtLMW683mTkgv2JtkYAtlzZmRFWjLBQ1yo8lz5UGbabEB6mNFLlTzA1OtWQl" as="fetch" type="application/wasm"></head>
+  <link rel="modulepreload" href="/hyperx-ui-9bcaf519a509e917.js" crossorigin="anonymous" integrity="sha384-YGOVr7o85q27Rg4SMLeu4467fSxaAEkPefi88t2yu059wvY/88wSp2gBbKI8aeFQ"><link rel="preload" href="/hyperx-ui-6d1897c6777487a5_bg.wasm" crossorigin="anonymous" integrity="sha384-XQPhJV0Rfznm/l1RMqRUaFShDUgDd8xE8+Vsx9bXrgfpz0ujj/NK8LR2io8xFuit" as="fetch" type="application/wasm"></head>
   <body>
 <script type="module">
-import init, * as bindings from '/hyperx-ui-489a3a1684c95da0.js';
-
-const wasm = await init({ module_or_path: '/hyperx-ui-8db8da5ceb0da009_bg.wasm' });
-
+import init, * as bindings from '/hyperx-ui-9bcaf519a509e917.js';
 
 window.wasmBindings = bindings;
+
+let wasm;
+try {
+
+    wasm = await init({ module_or_path: '/hyperx-ui-6d1897c6777487a5_bg.wasm' });
+} catch (error) {
+    dispatchEvent(new CustomEvent("TrunkApplicationStartupFailed", {detail: {error}}));
+    throw error;
+}
 
 
 dispatchEvent(new CustomEvent("TrunkApplicationStarted", {detail: {wasm}}));

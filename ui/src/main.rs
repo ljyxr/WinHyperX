@@ -24,12 +24,13 @@ async fn fetch_text(                                                // 请求函
 ) -> Result<String, String> {                                        // 返回响应文本或错误
     let init = RequestInit::new();                                  // 请求选项
     init.set_method(method);                                        // 设置方法
+    let headers = web_sys::Headers::new().map_err(|e| js_err(&e))?; // 构造请求头（GET 也带）
+    headers.set("Cache-Control", "no-store").map_err(|e| js_err(&e))?; // 禁止 WebView2 缓存轮询响应
     if let Some(b) = body {                                         // 有请求体
         init.set_body(&wasm_bindgen::JsValue::from_str(b));         // 写入 JSON 文本
-        let headers = web_sys::Headers::new().map_err(|e| js_err(&e))?; // 构造请求头
         headers.set("Content-Type", "application/json").map_err(|e| js_err(&e))?; // 声明 JSON
-        init.set_headers(&headers.into());                          // 绑定请求头
     }                                                               // 判断结束
+    init.set_headers(&headers.into());                              // 绑定全部请求头
     let url = format!("/{}", path.strip_prefix('/').unwrap_or(path)); // 归一化路径（相对当前端口根）
     let req = web_sys::Request::new_with_str_and_init(&url, &init)  // 构造 Request
         .map_err(|e| js_err(&e))?;                                  // 错误转换
@@ -159,18 +160,29 @@ fn App() -> impl IntoView {                                         // 组件函
 
     load_all();                                                     // 首屏立即加载
 
-    // 每 3 秒轮询状态，使电量、连接态、耳机物理按键改动实时反映到界面。           // 仅一个轻量 GET，无 HID 额外开销
+    // 自动刷新：每 2 秒轮询（与后端 HID 刷新节奏一致），并在窗口获焦/页面重新可见时立即同步。
+    // 序号保证旧响应不会覆盖新响应；仅轻量 GET /api/status，不触发额外 HID 读取。
+    static POLL_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0); // 轮询序号
     let poll = set_status;                                          // 捕获状态写句柄
-    let interval_cb = wasm_bindgen::closure::Closure::wrap(Box::new(move || { // JS 定时器回调
+    let poll_cb = wasm_bindgen::closure::Closure::wrap(Box::new(move || { // 定时器与焦点事件共用回调
+        let my = POLL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1; // 递增序号
         let s = poll;                                               // 复制写句柄
         spawn_local(async move {                                    // 异步请求
-            if let Ok(v) = api_get::<StatusDto>("api/status").await { s.set(Some(v)); } // 更新状态（裸 DTO）
+            if let Ok(v) = api_get::<StatusDto>("api/status").await { // 读取最新快照
+                if my == POLL_SEQ.load(std::sync::atomic::Ordering::Relaxed) { // 丢弃乱序旧响应
+                    s.set(Some(v));                                 // 更新状态（裸 DTO）
+                }                                                   // 判断结束
+            }                                                       // 判断结束
         });                                                         // 任务结束
     }) as Box<dyn FnMut()>);                                        // 闭包类型擦除
     if let Some(win) = web_sys::window() {                          // 取得 window
-        let _ = win.set_interval_with_callback_and_timeout_and_arguments_0(interval_cb.as_ref().unchecked_ref(), 3000); // 3 秒轮询
+        let _ = win.set_interval_with_callback_and_timeout_and_arguments_0(poll_cb.as_ref().unchecked_ref(), 2000); // 2 秒轮询
+        let _ = win.add_event_listener_with_callback("focus", poll_cb.as_ref().unchecked_ref()); // 窗口获焦立即同步
+        if let Some(doc) = win.document() {                         // 取得 document
+            let _ = doc.add_event_listener_with_callback("visibilitychange", poll_cb.as_ref().unchecked_ref()); // 恢复可见立即同步
+        }                                                           // 判断结束
     }                                                               // 判断结束
-    interval_cb.forget();                                           // 页面生命周期内保持回调存活
+    poll_cb.forget();                                               // 页面生命周期内保持回调存活
 
     // 保存全局设置并弹出结果提示。                                         // 供低电量滑块、开机启动、后台启动调用
     let save_settings = move |dto: SettingsDto, ok_msg: &'static str| { // 闭包

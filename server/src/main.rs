@@ -272,6 +272,14 @@ fn build_router(state: Arc<AppState>) -> Router {                    // 路由�
         .route("/api/refresh", post(api_refresh))                   // 立即刷新状态
         .route("/api/sim/battery", post(api_sim_battery))           // 模拟电量（仅模拟模式）
         .fallback(embedded::serve_asset)                            // 其余路径走内嵌静态资源
+        .layer(axum::middleware::from_fn(|req: axum::extract::Request, next: axum::middleware::Next| async move {
+            let mut resp = next.run(req).await;                     // 正常处理请求
+            resp.headers_mut().insert(                              // 统一禁用缓存，保证轮询始终取到最新设备快照
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),   // 不缓存任何 API/静态响应
+            );                                                      // 写入响应头
+            resp                                                    // 返回响应
+        }))                                                         // 无缓存中间件结束
         .layer(CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any)) // 本地允许跨域
         .with_state(state)                                          // 注入共享状态
 }                                                                   // build_router 结束
