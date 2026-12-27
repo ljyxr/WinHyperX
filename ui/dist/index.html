@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>WinHyperX - Cloud Alpha Wireless</title>
     <link rel="icon" type="image/png" href="/hyperx-icon.png" />
-    <link rel="stylesheet" href="/style-12c427963173552a.css" integrity="sha384-TkNU1e5dnCnmfz6Zxv+eJDM5k9tZncW62jMi/ZnPJtwsWN+FsHEM/GZYJS4KcsC+"/>
+    <link rel="stylesheet" href="/style-b2566e2237f00ce1.css" integrity="sha384-VPKXUW7w+nAo1ox4E/BW9azp+8eQQAY7t8leJ/UC/P0c+G7X48BKpstdaY1Rt85j"/>
     
     
     
@@ -21,17 +21,17 @@
     
     
     
-  <link rel="modulepreload" href="/hyperx-ui-9bcaf519a509e917.js" crossorigin="anonymous" integrity="sha384-YGOVr7o85q27Rg4SMLeu4467fSxaAEkPefi88t2yu059wvY/88wSp2gBbKI8aeFQ"><link rel="preload" href="/hyperx-ui-6d1897c6777487a5_bg.wasm" crossorigin="anonymous" integrity="sha384-XQPhJV0Rfznm/l1RMqRUaFShDUgDd8xE8+Vsx9bXrgfpz0ujj/NK8LR2io8xFuit" as="fetch" type="application/wasm"></head>
+  <link rel="modulepreload" href="/hyperx-ui-c1f049818ee38f21.js" crossorigin="anonymous" integrity="sha384-j0FbsWrOsFjym0mcz8uycC7ey1CjfZ9HWw2qlIIMMX/WMhLqFiSRMAVUpHJjYKi4"><link rel="preload" href="/hyperx-ui-d50fa05abd2333b6_bg.wasm" crossorigin="anonymous" integrity="sha384-MPpr4mgLlI/UH+hI7VtInWkyGRsuC41DEhGthgj0E7fX9zZ2GNYI9aecqoXpSbBx" as="fetch" type="application/wasm"></head>
   <body>
 <script type="module">
-import init, * as bindings from '/hyperx-ui-9bcaf519a509e917.js';
+import init, * as bindings from '/hyperx-ui-c1f049818ee38f21.js';
 
 window.wasmBindings = bindings;
 
 let wasm;
 try {
 
-    wasm = await init({ module_or_path: '/hyperx-ui-6d1897c6777487a5_bg.wasm' });
+    wasm = await init({ module_or_path: '/hyperx-ui-d50fa05abd2333b6_bg.wasm' });
 } catch (error) {
     dispatchEvent(new CustomEvent("TrunkApplicationStartupFailed", {detail: {error}}));
     throw error;

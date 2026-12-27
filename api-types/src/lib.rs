@@ -21,7 +21,7 @@ pub struct StatusDto {                                              // 状态结
 /// 综合设置 DTO。                                                      // GET/PUT /api/settings
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SettingsDto {                                            // 设置结构
-    pub start_with_windows: bool,                                   // 开机启动
+                                   // 开机启动
     pub start_in_background: bool,                                  // 后台仅托盘
     pub low_battery_alert_percent: u8,                              // 低电量提醒百分比（0 关闭）
 }                                                                   // 结构体结束
@@ -49,6 +49,14 @@ pub struct EqDto {                                                  // EQ 结构
     pub dts_authorized: bool,                                       // 免 UAC 写权限状态
     #[serde(default)]                                               // 只读：当前 DTS 运行模式
     pub operating_mode: String,                                     // 如 APO4-Game1
+    #[serde(default)]                                               // 只读：是否处于不依赖 NGENUITY 驱动的独立模式
+    pub standalone: bool,                                           // true=本地配置/HID 独立运行，不加载 DTS APO4
+}                                                                   // 结构体结束
+
+/// 音频后端模式切换请求。                                              // POST /api/audio-mode
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AudioModeRequest {                                       // 请求结构
+    pub standalone: bool,                                           // true=强制独立模式；false=检测到 DTS APO4 时自动启用
 }                                                                   // 结构体结束
 
 /// 统一 API 包装（成功返回 data，失败返回 error 文案）。                    // 前端统一处理

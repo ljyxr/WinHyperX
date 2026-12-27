@@ -5,7 +5,7 @@ use crate::protocol::SleepTimer;                                    // 自动关
 use serde::{Deserialize, Serialize};                                // 序列化派生
 use std::path::PathBuf;                                             // 路径类型
 
-/// 10 段 EQ 的增益数组（dB，索引 0..10 对应 31Hz..16kHz）。               // 通过 Equalizer APO 生效
+/// 10 段 EQ 的增益数组（dB，索引 0..10 对应 31Hz..16kHz）。               // 通过 DTS APO4 生效，独立模式下保存在本地配置
 pub const EQ_BANDS: usize = 10;                                     // 频段数量
 /// 10 段均衡器中心频率（Hz），与 NGENUITY 常用 10 段布局一致。             // 用于生成 PK Filter
 pub const EQ_FREQS: [u32; EQ_BANDS] = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]; // 频率表
@@ -17,8 +17,8 @@ pub const EQ_MAX_GAIN: f32 = 12.0;                                  // 增益上
 pub struct Config {                                                 // 配置结构
     #[serde(default = "version_one")]                               // 缺省配置版本 1
     pub version: u32,                                               // 结构版本号
-    #[serde(default)]                                               // 是否开机启动
-    pub start_with_windows: bool,                                   // 随 Windows 启动
+    #[serde(default)]                                               // 是否强制独立模式（不依赖 NGENUITY DTS 驱动）
+    pub audio_standalone: bool,                                     // true=HID+本地 EQ 配置；false=检测到 DTS APO4 时自动启用
     #[serde(default)]                                               // 启动后是否仅在托盘运行
     pub start_in_background: bool,                                  // 仅托盘显示图标
     #[serde(default = "default_low_battery")]                       // 缺省低电量阈值 20%
@@ -28,7 +28,7 @@ pub struct Config {                                                 // 配置结
     #[serde(default)]                                               // 耳机端保存的设置
     pub headset: HeadsetSettings,                                   // 自动关机/侧音/语音提示
     #[serde(default)]                                               // EQ 配置
-    pub eq: EqSettings,                                             // Equalizer APO 参数
+    pub eq: EqSettings,                                             // 10 段 EQ 参数（DTS APO4 / 独立模式共用）
 }                                                                   // 结构体结束
 
 fn version_one() -> u32 { 1 }                                       // 默认版本
@@ -91,7 +91,7 @@ impl Default for Config {                                           // 默认配
     fn default() -> Self {                                          // 默认值
         Self {                                                      // 填充
             version: 1,                                             // 版本 1
-            start_with_windows: false,                              // 默认不擅自改开机自启
+            audio_standalone: false,                                // 默认自动检测 DTS APO4，缺失时自动降级独立模式
             start_in_background: false,                             // 默认显示窗口
             low_battery_alert_percent: default_low_battery(),       // 20% 提醒
             headset_initialized: false,                             // 首次运行不覆盖硬件
@@ -131,7 +131,8 @@ impl Config {                                                       // 配置持
         Ok(())                                                      // 成功
     }                                                               // save 结束
 
-    /// Equalizer APO 用户级配置文件路径：%APPDATA%\HyperXAlpha\eq.txt。   // 仅写此文件，无需管理员权限
+    /// 旧版 Equalizer APO 配置文件路径（保留兼容，当前不再使用）。          // 仅用于旧配置迁移参考
+    #[allow(dead_code)]
     pub fn eq_file() -> PathBuf {                                   // 路径函数
         Self::path().parent().map(std::path::Path::to_path_buf)      // 取得配置目录
             .unwrap_or_else(std::env::temp_dir)                      // 异常回退临时目录

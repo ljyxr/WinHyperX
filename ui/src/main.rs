@@ -2,7 +2,7 @@
 // WinHyperX Leptos UI（CSR / WASM）：仅与本地 Axum 服务通信，固定 400px 深色卡片风格。 // 页面：概述 / 电源与音频 / 均衡器 / 设置
 
 use leptos::*;                                                      // Leptos 响应式与 view! 宏
-use hyperx_api_types::{ApiResult, Empty, EqDto, HeadsetRequest, SettingsDto, StatusDto}; // 共享 DTO
+use hyperx_api_types::{ApiResult, AudioModeRequest, Empty, EqDto, HeadsetRequest, SettingsDto, StatusDto}; // 共享 DTO
 use wasm_bindgen::JsCast;                                           // JsValue 类型转换
 use wasm_bindgen_futures::spawn_local;                              // WASM 异步任务
 use web_sys::RequestInit;                                           // Fetch 请求选项
@@ -221,17 +221,39 @@ fn App() -> impl IntoView {                                         // 组件函
             dts_available: false,                                   // 只读字段由服务端回填
             dts_authorized: false,                                  // 只读字段由服务端回填
             operating_mode: String::new(),                          // 只读字段由服务端回填
+            standalone: false,                                      // 只读字段由服务端回填
         };                                                          // 构造结束
         let body = serde_json::to_string(&dto).unwrap_or_default(); // 序列化
         let n = notify;                                             // 提示
         let e = set_eq;                                             // EQ 状态写句柄
         spawn_local(async move {                                    // 异步保存
             match api_call::<EqDto>("api/eq", "PUT", Some(&body)).await { // PUT
-                Ok(v) => { e.set(Some(v)); n("DTS 音频设置已生效".to_string()); } // 成功
+                Ok(v) => {                                          // 成功
+                    let msg = if v.standalone { "独立模式：EQ 参数已保存到本地" } else { "DTS 音频设置已生效" }; // 模式文案
+                    e.set(Some(v)); n(msg.to_string());             // 更新并提示
+                }                                                   // 成功结束
                 Err(err) => n(format!("应用音频设置失败：{err}")),    // 失败
             }                                                       // 匹配结束
         });                                                         // 任务结束
     };                                                              // save_eq 结束
+
+    // 切换音频后端模式（独立模式不依赖 NGENUITY / DTS APO4 驱动）。           // 立即持久化并刷新 EQ 状态
+    let save_audio_mode = move |standalone: bool| {                 // 切换闭包
+        let body = serde_json::to_string(&AudioModeRequest { standalone }).unwrap_or_default(); // 序列化
+        let n = notify;                                             // 提示函数
+        let e = set_eq;                                             // EQ 状态写句柄
+        let ee = set_eq_enabled; let de = set_dts_enabled; let eg = set_eq_gains; let pr = set_eq_preset; // 表单句柄
+        spawn_local(async move {                                    // 异步请求
+            match api_call::<EqDto>("api/audio-mode", "POST", Some(&body)).await { // 切换模式
+                Ok(v) => {                                          // 成功
+                    eg.set(v.gains_db.clone()); ee.set(v.enabled); de.set(v.dts_enabled); pr.set(v.preset.clone()); // 同步表单
+                    e.set(Some(v));                                 // 保存模式状态
+                    n(if standalone { "已切换独立模式（无需 NGENUITY 驱动）".into() } else { "已切换 NGENUITY DTS 模式".into() }); // 提示
+                }                                                   // 成功结束
+                Err(err) => n(format!("切换运行模式失败：{err}")),   // 失败
+            }                                                       // 匹配结束
+        });                                                         // 任务结束
+    };                                                              // save_audio_mode 结束
 
     view! {                                                         // 主视图开始
         <div class="app">                                           // 400px 固定主容器
@@ -366,13 +388,26 @@ fn App() -> impl IntoView {                                         // 组件函
                     </Card>                                         // 麦克风卡片结束
                 </Show>                                             // 电源与音频结束
                 <Show when=move || tab.get() == 2 fallback=|| ()>   // 音频与均衡器页
-                    <Card title="DTS Headphone:X 与 10 段均衡器" hint="DTS APO4"> // 音频卡片
+                    <Card title="DTS Headphone:X 与 10 段均衡器" hint="Audio"> // 音频卡片
+                        {move || {                                  // 音频后端模式切换
+                            let standalone = eq.get().map(|v| v.standalone).unwrap_or(false); // 当前是否独立模式
+                            let f = save_audio_mode;                // 切换函数
+                            view! {                                 // 视图
+                                <div class="row" style="align-items:center; justify-content:space-between; margin-bottom:12px;"> // 模式行
+                                    <div>                           // 文案
+                                        <div style="font-size:13px; font-weight:600;">"独立模式（无需 NGENUITY 驱动）"</div> // 标题
+                                        <div class="sub">{if standalone { "仅 HID 硬件控制 + 本地 EQ 配置，不加载 DTS APO4" } else { "已接入 NGENUITY DTS APO4，系统级 EQ 与空间音效实时生效" }}</div> // 说明
+                                    </div>                          // 文案结束
+                                    <button class="switch" class:on=move || standalone on:click=move |_| f(!standalone)></button> // 切换按钮
+                                </div>                              // 模式行结束
+                            }                                       // 视图结束
+                        }}                                          // 模式切换结束
                         <div class="row" style="align-items:center; justify-content:space-between; margin-bottom:10px;"> // DTS 开关行
                             <div>                                   // 文案块
                                 <div style="font-size:13px; font-weight:600;">"DTS Headphone:X 空间音效"</div> // 标题
-                                <div class="sub">"与 NGENUITY 共用同一驱动，实时生效"</div> // 说明
+                                <div class="sub">{move || if eq.get().map(|v| v.standalone).unwrap_or(false) { "独立模式下不可用" } else { "与 NGENUITY 共用同一驱动，实时生效" }}</div> // 说明
                             </div>                                  // 文案结束
-                            <button class="switch" class:on=move || dts_enabled.get() on:click=move |_| { // 开关
+                            <button class="switch" class:on=move || dts_enabled.get() disabled=move || eq.get().map(|v| v.standalone).unwrap_or(true) on:click=move |_| { // 开关
                                 let next = !dts_enabled.get();       // 取反
                                 set_dts_enabled.set(next);           // 更新信号
                                 let f = save_eq;                    // 复制保存函数
@@ -437,15 +472,24 @@ fn App() -> impl IntoView {                                         // 组件函
                         </div>                                      // 滑块列表结束
                         {move || {                                  // DTS APO 状态与一次性授权
                             let e = eq.get();                       // 读取 EQ 状态
+                            let standalone = e.as_ref().map(|v| v.standalone).unwrap_or(true); // 是否独立模式
                             let available = e.as_ref().map(|v| v.dts_available).unwrap_or(false); // 是否检测到 DTS APO
                             let authorized = e.as_ref().map(|v| v.dts_authorized).unwrap_or(false); // 是否已授权
                             let mode = e.as_ref().map(|v| v.operating_mode.clone()).unwrap_or_default(); // 当前模式
                             view! {                                 // 视图
                                 <div class="notice">                // 提示区
-                                    <strong>"DTS APO4 状态："</strong> // 标题
-                                    {if !available { "未检测到 DTS 音频驱动，请先在 NGENUITY 中安装 DTS 驱动".to_string() } else if authorized { format!("已授权 · 当前模式 {mode} · 调节即时生效") } else { "已检测到，需授权一次才能调节".to_string() }} // 状态文案
-                                    <br/>                           // 换行
-                                    "本页直接读写 NGENUITY 使用的 DTS APO4 参数，与 NGENUITY 双向同步；请勿再安装 Equalizer APO 等冲突软件。" // 说明
+                                    <strong>{if standalone { "独立模式：" } else { "DTS APO4 状态：" }}</strong> // 标题
+                                    {if standalone {
+                                        "不依赖 NGENUITY 驱动；电量、定时器、侧音、语音提示与低电量提醒全部正常，EQ 参数仅保存在本地配置，安装 NGENUITY DTS APO4 后可切回系统级 EQ".to_string()
+                                    } else if authorized {
+                                        format!("已授权 · 当前模式 {mode} · 调节即时生效")
+                                    } else {
+                                        "已检测到，需授权一次才能调节".to_string()
+                                    }} // 状态文案
+                                    <Show when=move || !standalone fallback=|| ()> // 仅 DTS 模式显示冲突提示
+                                        <br/>                       // 换行
+                                        "本页直接读写 NGENUITY 使用的 DTS APO4 参数，与 NGENUITY 双向同步；请勿再安装 Equalizer APO 等冲突软件。" // 说明
+                                    </Show>                         // 条件结束
                                 </div>                              // 提示结束
                                 <Show when=move || available && !authorized fallback=|| ()> // 未授权时显示按钮
                                         <button class="btn primary" style="margin-top:10px;" on:click=move |_| { // 授权按钮
@@ -473,7 +517,7 @@ fn App() -> impl IntoView {                                         // 组件函
                             on:input=move |ev| set_low_batt.set(event_target_value(&ev).parse().unwrap_or(20)) // 拖动实时显示
                             on:change=move |_| {                    // 松开即保存，无需点应用
                                 let s = settings.get().unwrap_or(SettingsDto { // 兜底设置
-                                    start_with_windows: false, start_in_background: false, low_battery_alert_percent: 20, // 默认值
+                                    start_in_background: false, low_battery_alert_percent: 20, // 默认值
                                 });                                 // 兜底结束
                                 let dto = SettingsDto { low_battery_alert_percent: low_batt.get(), ..s }; // 更新阈值
                                 let f = save_settings;              // 保存函数
@@ -483,23 +527,7 @@ fn App() -> impl IntoView {                                         // 组件函
                         <div class="batt-alert-scale"><span>"0%（关闭）"</span><span>"50%"</span><span>"100%"</span></div> // 刻度
                         <div class="sub" style="margin-top:8px;">"0% 表示关闭提醒；每次低电量过程只弹一次，充电或回升后自动重新武装。"</div> // 说明
                     </Card>                                         // 低电量卡片结束
-                    <Card title="启动行为" hint="Startup">           // 启动行为卡片
-                        {move || {                                  // 开机启动开关
-                            let on = settings.get().map(|s| s.start_with_windows).unwrap_or(false); // 状态
-                            let f = save_settings;                  // 保存函数
-                            view! {                                 // 视图
-                                <div class="row" style="align-items:center; justify-content:space-between; margin-bottom:14px;"> // 行
-                                    <div>                           // 文案
-                                        <div style="font-size:13px; font-weight:600;">"开机启动"</div> // 标题
-                                        <div class="sub">"随 Windows 登录后自动启动"</div> // 说明
-                                    </div>                          // 文案结束
-                                    <button class="switch" class:on=move || on on:click=move |_| { // 开关
-                                        let s = settings.get().unwrap_or(SettingsDto { start_with_windows: false, start_in_background: false, low_battery_alert_percent: 20 }); // 兜底
-                                        f(SettingsDto { start_with_windows: !on, ..s }, "开机启动设置已更新"); // 保存
-                                    }></button>                     // 开关结束
-                                </div>                              // 行结束
-                            }                                       // 视图结束
-                        }}                                          // 开机启动结束
+                    <Card title="运行行为" hint="Startup">           // 运行行为卡片
                         {move || {                                  // 后台运行开关
                             let on = settings.get().map(|s| s.start_in_background).unwrap_or(false); // 状态
                             let f = save_settings;                  // 保存函数
@@ -510,7 +538,7 @@ fn App() -> impl IntoView {                                         // 组件函
                                         <div class="sub">"启动后仅在任务栏显示图标，双击打开主界面"</div> // 说明
                                     </div>                          // 文案结束
                                     <button class="switch" class:on=move || on on:click=move |_| { // 开关
-                                        let s = settings.get().unwrap_or(SettingsDto { start_with_windows: false, start_in_background: false, low_battery_alert_percent: 20 }); // 兜底
+                                        let s = settings.get().unwrap_or(SettingsDto { start_in_background: false, low_battery_alert_percent: 20 }); // 兜底
                                         f(SettingsDto { start_in_background: !on, ..s }, "后台运行设置已更新"); // 保存
                                     }></button>                     // 开关结束
                                 </div>                              // 行结束
@@ -520,7 +548,8 @@ fn App() -> impl IntoView {                                         // 组件函
                     <Card title="关于与诊断" hint="System">           // 诊断卡片
                         <div class="sub">"协议：HyperX 0xFF43/0x0202 · Report ID 0x21 · 31B Interrupt"</div> // 协议摘要
                         <div class="sub" style="margin-top:6px;">"接收器：USB 03F0:098D（Cloud Alpha Wireless，不含 Alpha 2）"</div> // 硬件摘要
-                        <div class="sub" style="margin-top:6px;">"配置：%APPDATA%\\HyperXAlpha\\config.json · EQ/DTS 存于 DTS APO4"</div> // 配置路径
+                        <div class="sub" style="margin-top:6px;">"配置：%APPDATA%\\HyperXAlpha\\config.json · DTS 模式 EQ 存于 DTS APO4，独立模式仅存本地"</div> // 配置路径
+                        <div class="sub" style="margin-top:6px;">"开机启动统一由 WinHub 管理，本程序不写入 HKCU Run 自启项"</div> // 自启说明
                         <div class="sub" style="margin-top:6px;">"日志：%APPDATA%\\HyperXAlpha\\winhyperx.log"</div> // 日志路径
                     </Card>                                         // 诊断卡片结束
                 </Show>                                             // 设置结束

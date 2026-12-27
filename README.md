@@ -1,6 +1,6 @@
 # WinHyperX — HyperX Cloud Alpha Wireless Windows 11 管理控制台
 
-仿 WinRazer / 雷云 4 风格开发的 **单文件原生桌面应用**，采用 HyperX 红主题，418px 固定宽度深色卡片 UI，无任何常驻 Chromium 或外部运行时依赖。支持真机 HID 读写、与 NGENUITY 共用同一 DTS APO4 驱动真源的 **DTS Headphone:X 空间音效开关 + 10 段均衡器**、任务栏托盘与 Windows 11 低电量 Toast 提醒。
+仿 WinRazer / 雷云 4 风格开发的 **单文件原生桌面应用**，采用 HyperX 红主题，418px 固定宽度深色卡片 UI，无任何常驻 Chromium 或外部运行时依赖。支持真机 HID 读写、**不依赖 NGENUITY 驱动的独立运行模式**、检测到 NGENUITY DTS APO4 时的 **DTS Headphone:X 空间音效开关 + 10 段均衡器**、任务栏托盘与 Windows 11 低电量 Toast 提醒。开机启动统一由 WinHub 管理，本程序不再写入 HKCU Run 自启项。
 
 ![WinHyperX 运行原理图](docs/architecture.svg)
 
@@ -10,8 +10,8 @@
 |------|------|
 | 概述 | 官网提取的透明耳机主图、型号、电量百分比、雷云同款电量 SVG 与充电动画、按 300h@50% 粗估续航、连接/充电/自动关机/语音提示四宫格 |
 | 电源与音频 | 自动关机定时器 `关闭 / 10 / 20 / 30 分钟`、侧音开关（含等级 2）、语音提示开关 |
-| 均衡器 | **DTS Headphone:X 空间音效开关**、10 段均衡器开关、5 个预设（平直 / 低音增强 / 人声清晰 / 竞技定位 / Harman 校正）、SVG 实时频响曲线、10 段 ±12 dB 整数滑块、DTS APO4 驱动状态与一次性权限检查；与 NGENUITY 双向同步 |
-| 设置 | 低电量提醒百分比拖动条（0% 关闭，松开即保存）、开机启动、后台仅托盘运行、协议与配置路径说明 |
+| 均衡器 | 音频后端模式切换（**独立模式 / NGENUITY DTS APO4**）、DTS Headphone:X 空间音效开关、10 段均衡器开关、5 个预设（平直 / 低音增强 / 人声清晰 / 竞技定位 / Harman 校正）、SVG 实时频响曲线、10 段 ±12 dB 整数滑块、DTS APO4 驱动状态与一次性权限检查；DTS 模式下与 NGENUITY 双向同步 |
+| 设置 | 低电量提醒百分比拖动条（0% 关闭，松开即保存）、后台仅托盘运行、协议与配置路径说明（开机启动统一在 WinHub 设置） |
 
 - **首次运行保护**：首次启动只反向读取硬件当前定时器与语音提示，**绝不覆盖**用户已有耳机设置；仅当用户通过本应用显式写入过耳机设置（`headset_initialized = true`）后，启动与重连才自动恢复已保存设置。重连恢复延迟 2 秒等待固件初始化完成。
 - **低开销**：无游戏感知自动化、无后台轮询进程、无常驻 WebView2（关闭窗口即释放 Chromium，仅托盘运行 0 个 WebView2 进程）；监听线程每 5 秒刷新一次缓存，UI 每 3 秒只做一次本地 REST GET。
@@ -83,7 +83,17 @@ WinHyperX.exe --tray-only          # 仅后台托盘，不启动 WebView2
 WinHyperX.exe --no-tray            # 不建托盘（REST 调试）
 WinHyperX.exe --port 8742          # 自定义本地端口
 WinHyperX.exe --grant-dts-acl      # 提权子命令：为当前用户补充 DTS APO 键写权限
+WinHyperX.exe --standalone         # 强制独立模式（等价 --no-dts，不依赖 NGENUITY / DTS APO4）
 ```
+
+## 独立模式（不依赖 NGENUITY 驱动）
+
+未安装 NGENUITY / DTS APO4 时自动进入独立模式；也可在「均衡器」页切换「独立模式」开关或启动时加 `--standalone` 强制启用。独立模式下：
+
+- 所有标准 HID 功能完全可用：连接/电量/充电、自动关机定时器、侧音、语音提示、低电量 Toast、托盘与后台运行，无需任何 NGENUITY 驱动、无需管理员权限；
+- 10 段 EQ 与预设仍可调节并保存到 `%APPDATA%\HyperXAlpha\config.json`（不加载系统级 APO，DTS Headphone:X 开关自动禁用）；
+- 检测到 DTS APO4 后可一键切回「NGENUITY DTS 模式」，系统级 EQ 与空间音效与 NGENUITY 双向同步；
+- 启动时仅幂等删除旧版 `HKCU\...\Run\WinHyperX` 自启项，开机启动统一由 WinHub 管理。
 
 点窗口 `X` 隐藏到托盘并释放 WebView2；托盘双击或右键「主界面」恢复窗口；右键「退出」结束进程。端口默认 `8741`，仅绑定 `127.0.0.1`；重复启动会唤醒已有窗口。
 
@@ -110,7 +120,8 @@ NGENUITY 的 10 段 EQ 与 DTS Headphone:X 空间音效均由 `DtsHPXV2Apo4Servi
 | GET/PUT | `/api/settings` | 开机启动、后台启动、低电量阈值 |
 | POST | `/api/headset` | 写入 `{sleep_timer?, sidetone?, voice_prompts?}` 并回读校验 |
 | GET/PUT | `/api/eq` | 读取/写入 DTS APO4 的 10 段 EQ 与 DTS Headphone:X 开关 |
-| POST | `/api/eq/configure` | 检查并补充 DTS APO 键写权限（权限不足时请求 UAC 一次） |
+| POST | `/api/eq/configure` | 检查并补充 DTS APO 键写权限（权限不足时请求 UAC 一次；独立模式拒绝） |
+| POST | `/api/audio-mode` | 切换 `{standalone: true/false}` 独立模式 / NGENUITY DTS 模式并持久化 |
 | POST | `/api/refresh` | 立即刷新耳机状态 |
 | POST | `/api/sim/battery` | 仅模拟模式：设置 `{battery_raw, charging, connected}` 用于验证低电量提醒 |
 
@@ -120,7 +131,7 @@ NGENUITY 的 10 段 EQ 与 DTS Headphone:X 空间音效均由 `DtsHPXV2Apo4Servi
 - EQ / DTS：`HKLM\SOFTWARE\DTS\APO\{endpoint_guid}`（与 NGENUITY 共用）
 - 日志：`%APPDATA%\HyperXAlpha\winhyperx.log`
 - WebView2 用户数据：`%APPDATA%\HyperXAlpha\WebView2`
-- 开机启动：`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\WinHyperX`（值 `"<exe>" --tray-only`）
+- 开机启动：已移除本程序自启项，统一由 WinHub 的 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\WinHub` 管理
 
 ## 许可证
 

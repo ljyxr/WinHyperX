@@ -158,6 +158,7 @@ input[type="range"] { width: 100%; accent-color: var(--green); }                
 }                                                                                             /* 当前样式规则结束 */
 .switch.on { background: var(--green-dim); }                                                  /* 选择器 .switch.on */
 .switch.on::after { left: 22px; background: var(--green); }                                   /* 选择器 .switch.on::after */
+.switch:disabled { opacity: .42; cursor: not-allowed; }                                      /* 禁用态（独立模式下 DTS 开关） */
 
 .game-row {                                                                                   /* 选择器 .game-row */
   display: flex; gap: 8px; align-items: center; padding: 8px 0;                               /* 布局显示方式：flex; gap: 8px; align-items: center; */
