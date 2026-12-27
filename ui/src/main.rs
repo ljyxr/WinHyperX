@@ -16,13 +16,13 @@ fn js_err(e: &wasm_bindgen::JsValue) -> String {                    // 错误格
     "网络请求失败".to_string()                                       // 兜底文案
 }                                                                   // js_err 结束
 
-/// 统一 API 调用：自动包装 ApiResult<T>，把 error 转为 Err(String)。            // 所有写接口均返回包装体
-async fn api_call<T: serde::de::DeserializeOwned>(                  // 泛型请求
+/// 底层 HTTP 文本请求：统一拼接绝对路径、设置 JSON 头并返回响应文本。         // 供 api_get / api_call 共用
+async fn fetch_text(                                                // 请求函数
     path: &str,                                                     // 相对路径
     method: &str,                                                   // HTTP 方法
     body: Option<&str>,                                             // 可选 JSON 请求体
-) -> Result<T, String> {                                            // 返回业务数据或错误
-    let init = RequestInit::new();                              // 请求选项
+) -> Result<String, String> {                                        // 返回响应文本或错误
+    let init = RequestInit::new();                                  // 请求选项
     init.set_method(method);                                        // 设置方法
     if let Some(b) = body {                                         // 有请求体
         init.set_body(&wasm_bindgen::JsValue::from_str(b));         // 写入 JSON 文本
@@ -30,7 +30,7 @@ async fn api_call<T: serde::de::DeserializeOwned>(                  // 泛型请
         headers.set("Content-Type", "application/json").map_err(|e| js_err(&e))?; // 声明 JSON
         init.set_headers(&headers.into());                          // 绑定请求头
     }                                                               // 判断结束
-    let url = format!("/{}", path.strip_prefix('/').unwrap_or(path)); // 归一化路径
+    let url = format!("/{}", path.strip_prefix('/').unwrap_or(path)); // 归一化路径（相对当前端口根）
     let req = web_sys::Request::new_with_str_and_init(&url, &init)  // 构造 Request
         .map_err(|e| js_err(&e))?;                                  // 错误转换
     let resp_val = wasm_bindgen_futures::JsFuture::from(            // 发起 fetch
@@ -40,7 +40,22 @@ async fn api_call<T: serde::de::DeserializeOwned>(                  // 泛型请
     let text_js = wasm_bindgen_futures::JsFuture::from(             // 读取响应文本
         resp.text().map_err(|e| js_err(&e))?,                       // text()
     ).await.map_err(|e| js_err(&e))?;                               // 等待
-    let text = text_js.as_string().ok_or_else(|| "非 UTF-8 响应".to_string())?; // 转 String
+    text_js.as_string().ok_or_else(|| "非 UTF-8 响应".to_string())  // 转 String
+}                                                                   // fetch_text 结束
+
+/// 读取接口调用：GET /api/status、/api/settings、/api/eq 返回裸 DTO（无包装体）。 // 与服务端响应格式严格一致
+async fn api_get<T: serde::de::DeserializeOwned>(path: &str) -> Result<T, String> { // 泛型读取
+    let text = fetch_text(path, "GET", None).await?;                // 发起 GET
+    serde_json::from_str(&text).map_err(|e| format!("解析失败: {e}")) // 直接反序列化裸 DTO
+}                                                                   // api_get 结束
+
+/// 写入接口调用：自动解包 ApiResult<T>，把 error 转为 Err(String)。          // 所有写接口均返回包装体
+async fn api_call<T: serde::de::DeserializeOwned>(                  // 泛型请求
+    path: &str,                                                     // 相对路径
+    method: &str,                                                   // HTTP 方法
+    body: Option<&str>,                                             // 可选 JSON 请求体
+) -> Result<T, String> {                                            // 返回业务数据或错误
+    let text = fetch_text(path, method, body).await?;               // 发起请求取回文本
     let wrapper: ApiResult<T> = serde_json::from_str(&text).map_err(|e| format!("解析失败: {e}"))?; // 反序列化包装体
     if wrapper.ok {                                                 // 成功分支
         wrapper.data.ok_or_else(|| "响应缺少数据".to_string())       // 取出 data
@@ -127,12 +142,12 @@ fn App() -> impl IntoView {                                         // 组件函
         let lb = set_low_batt; let eg = set_eq_gains;               // 表单写句柄
         let ee = set_eq_enabled; let de = set_dts_enabled; let pr = set_eq_preset; // 更多句柄
         spawn_local(async move {                                    // 异步加载
-            if let Ok(v) = api_call::<StatusDto>("api/status", "GET", None).await { st.set(Some(v)); } // 状态
-            if let Ok(v) = api_call::<SettingsDto>("api/settings", "GET", None).await { // 设置
+            if let Ok(v) = api_get::<StatusDto>("api/status").await { st.set(Some(v)); } // 状态（裸 DTO）
+            if let Ok(v) = api_get::<SettingsDto>("api/settings").await { // 设置（裸 DTO）
                 lb.set(v.low_battery_alert_percent);                // 同步低电量滑块
                 se.set(Some(v));                                    // 保存设置
             }                                                       // 判断结束
-            if let Ok(v) = api_call::<EqDto>("api/eq", "GET", None).await { // EQ/DTS
+            if let Ok(v) = api_get::<EqDto>("api/eq").await { // EQ/DTS（裸 DTO）
                 eg.set(v.gains_db.clone());                         // 同步 10 段增益
                 ee.set(v.enabled);                                  // 同步 EQ 开关
                 de.set(v.dts_enabled);                              // 同步 DTS 开关
@@ -149,7 +164,7 @@ fn App() -> impl IntoView {                                         // 组件函
     let interval_cb = wasm_bindgen::closure::Closure::wrap(Box::new(move || { // JS 定时器回调
         let s = poll;                                               // 复制写句柄
         spawn_local(async move {                                    // 异步请求
-            if let Ok(v) = api_call::<StatusDto>("api/status", "GET", None).await { s.set(Some(v)); } // 更新状态
+            if let Ok(v) = api_get::<StatusDto>("api/status").await { s.set(Some(v)); } // 更新状态（裸 DTO）
         });                                                         // 任务结束
     }) as Box<dyn FnMut()>);                                        // 闭包类型擦除
     if let Some(win) = web_sys::window() {                          // 取得 window
