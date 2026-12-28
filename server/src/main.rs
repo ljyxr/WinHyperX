@@ -222,6 +222,9 @@ fn main() {                                                         // 入口
         eq::DtsState::default()                                     // 空 DTS 状态
     } else {
         eq::migrate_legacy_gains();                                 // 启动时把旧 1 dB 刻度一次性迁移为 DTS 真实的 0.1 dB
+        if let Err(e) = eq::apply(&eq::DtsPatch::default()) {       // 按 NGENUITY 时序激活 APO 绑定/OpMode（不依赖 NGENUITY 常驻）
+            log::warn!("DTS APO 激活失败: {e}");                    // 记录，后续请求会自动补发
+        }                                                           // 判断结束
         let dts = eq::read_state();                                 // 读取当前 DTS APO 参数
         log::info!("DTS APO: available={} authorized={} mode={} eq={} dts={}", // 记录诊断信息
             dts.available, dts.authorized, dts.operating_mode, dts.eq_enabled, dts.dts_enabled); // 参数
@@ -390,6 +393,7 @@ async fn api_headset(                                               // 处理器
 
 /// GET /api/eq                                                       // 返回 EQ/DTS 状态；无 NGENUITY 时自动处于独立模式
 async fn api_get_eq(State(state): State<Arc<AppState>>) -> Json<EqDto> { // 处理器
+    if !state.standalone_cli { eq::ensure_applied(); }              // 漂移守卫：第三方回写时自动恢复我们的 EQ/DTS
     Json(build_eq_dto(&state))                                      // 由后端模式构造
 }                                                                   // api_get_eq 结束
 

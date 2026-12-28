@@ -31,13 +31,15 @@ const HEADSET_NAME: &str = "HyperX Cloud Alpha Wireless";           // 耳机型
 const MMDEVICES_RENDER: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render"; // 输出设备根
 /// DTS APO4 全局参数根键。                                              // 每个端点 GUID 对应一个子键
 const DTS_APO_ROOT: &str = r"SOFTWARE\DTS\APO";                      // DTS 参数根
-/// 待补发到 COM 的最新期望控件（注册表已落盘，COM 瞬态不可用时由后台重试）。   // 始终代表用户最后一次操作
+/// 待补发到 COM 的最新期望音频状态（注册表已落盘，COM 瞬态不可用时由后台重试）。 // 始终代表用户最后一次操作
 struct DesiredAudio {                                               // 期望状态
-    controls: Vec<(String, i32)>,                                   // 公开控件名与整数值
+    spec: dts_com::AudioApplySpec,                                  // NGENUITY 同源完整下发请求
     synced: bool,                                                   // 是否已全部模式下发成功
 }                                                                   // 结构结束
 static DESIRED: Mutex<Option<DesiredAudio>> = Mutex::new(None);     // 全局期望值
 static RETRY_ACTIVE: AtomicBool = AtomicBool::new(false);           // 后台补发线程运行标记
+/// 最近一次成功下发的期望状态与时刻：用于检测 NGENUITY/DTS 服务回写漂移并自动纠正。 // 防止 EQ 被第三方静默重置
+static LAST_APPLIED: Mutex<Option<(std::time::Instant, dts_com::AudioApplySpec)>> = Mutex::new(None); // 漂移守卫
 
 /// DTS 参数块中的单条「名称=值」记录。                                     // 真机所有条目均为 kind=6（ASCII 字符串）
 #[derive(Clone, Debug, PartialEq)]
@@ -251,7 +253,9 @@ pub fn read_state() -> DtsState {                                   // 读取函
     if let Some(raw) = read_binary(k, &mode_value) {                // 读取参数块
         let entries = parse_block(&raw);                            // 解析
         st.eq_enabled = get_value(&entries, "SFX:Eagle-GEQ Enable") == Some("1"); // EQ 开关
-        st.dts_enabled = get_value(&entries, "SFX:Eagle-TBHDX Enable") == Some("1"); // DTS 空间音效
+        // NGENUITY 用 OpMode=APO4-Game2 表示 DTS 空间音效开启；Game1 不公开 TBHDX 控件
+        st.dts_enabled = mode.contains("APO4-Game2")                 // 首选：当前运行模式为 Game2
+            || get_value(&entries, "SFX:Eagle-TBHDX Enable") == Some("1"); // 兼容：旧版 TBHDX 注册表开关
         for i in 0..EQ_BANDS {                                      // 逐段读取增益
             let name = format!("SFX:Eagle-GEQ Band{i} Gain");       // 参数名
             let raw = get_value(&entries, &name).unwrap_or("0");     // 读取 0.1 dB 整数字符串
@@ -267,7 +271,7 @@ pub fn read_state() -> DtsState {                                   // 读取函
 pub fn migrate_legacy_gains() -> bool {                              // 迁移函数
     let Some((path, _)) = locate_apo_key() else { return false; };  // 未找到 APO
     let Some(k) = open_key(&path, KEY_READ.0 | KEY_SET_VALUE.0) else { return false; }; // 无写权限则跳过
-    let result = (|| -> Option<Vec<(String, i32)>> {                // 作用域确保关闭键
+    let result = (|| -> Option<(bool, Vec<f32>, usize)> {           // 作用域确保关闭键
         let mut legacy = false;                                     // 是否为旧刻度
         let mut all: Vec<(String, Vec<Entry>)> = Vec::new();        // 缓存全部模式块
         for mode in dts_com::EQ_MODES {                             // 遍历全部模式
@@ -302,24 +306,33 @@ pub fn migrate_legacy_gains() -> bool {                              // 迁移�
         let curr_mode = get_value(&curr_parsed, "APO4-Operating Mode").unwrap_or("APO4-Game1").to_string(); // 模式名
         let curr_entries = parse_block(&read_binary(k, &format!("ApoOpMode:{curr_mode}/APO4-Headphone")).unwrap_or_default()); // 当前块
         let geq_on = get_value(&curr_entries, "SFX:Eagle-GEQ Enable") == Some("1"); // EQ 开关
-        controls.push(("SFX:Eagle-GEQ Enable".into(), geq_on as i32)); // 一并触发 APO 重载
-        Some(controls)                                              // 返回待下发控件
+        let gains: Vec<f32> = (0..EQ_BANDS).map(|i| {               // 读取迁移后的 10 段 dB
+            gain_from_raw(get_value(&curr_entries, &format!("SFX:Eagle-GEQ Band{i} Gain")).unwrap_or("0")) // 换算为 dB
+        }).collect();                                              // 收集
+        Some((geq_on, gains, controls.len()))                        // 返回迁移结果
     })();                                                           // 执行结束
     unsafe { let _ = RegCloseKey(k); }                                      // 关闭键
-    let Some(controls) = result else { return false; };             // 无需迁移
-    log::info!("DTS GEQ 增益刻度已从 1 dB 迁移为 0.1 dB（{} 个控件）", controls.len()); // 日志
-    match dts_com::apply_all(&controls) {                           // 单次 COM 会话下发
-        Ok(report) => schedule_com_sync(controls, report.complete()), // 登记并按需补发
-        Err(e) => { log::warn!("DTS GEQ 迁移 COM 下发失败，将补发: {e}"); schedule_com_sync(controls, false); } // 重试
+    let Some((eq_enabled, gains_db, count)) = result else { return false; }; // 无需迁移
+    log::info!("DTS GEQ 增益刻度已从 1 dB 迁移为 0.1 dB（{count} 个控件）"); // 日志
+    let state = read_state();                                       // 读取迁移后状态
+    let spec = dts_com::AudioApplySpec {                            // 构造 NGENUITY 同源下发请求
+        endpoint_guid: state.endpoint_guid,                         // 端点 GUID
+        eq_enabled,                                                 // EQ 开关
+        gains_db,                                                   // 10 段 dB
+        dts_enabled: state.dts_enabled,                             // DTS 空间音效
+    };                                                              // 请求结束
+    match dts_com::apply_like_ngenuity(&spec) {                     // 单次 COM 会话按 NGENUITY 时序下发
+        Ok(report) => schedule_com_sync(spec, report.complete()),   // 登记并按需补发
+        Err(e) => { log::warn!("DTS GEQ 迁移 COM 下发失败，将补发: {e}"); schedule_com_sync(spec, false); } // 重试
     }                                                               // match 结束
     true                                                            // 已迁移
 }                                                                   // migrate_legacy_gains 结束
 
 /// 标记最新期望值已同步，或启动一次后台补发（COM 控件集瞬态不可用时自动重试）。    // 失败不阻断前台操作
-fn schedule_com_sync(controls: Vec<(String, i32)>, synced: bool) {  // 调度函数
+fn schedule_com_sync(spec: dts_com::AudioApplySpec, synced: bool) { // 调度函数
     {                                                               // 作用域释放锁后再启线程
         let mut desired = DESIRED.lock().unwrap_or_else(|e| e.into_inner()); // 取期望值锁
-        *desired = Some(DesiredAudio { controls, synced });          // 覆盖为用户最新一次操作
+        *desired = Some(DesiredAudio { spec, synced });              // 覆盖为用户最新一次操作
     }                                                               // 释放锁
     if synced { return; }                                           // 已全部下发则无需补发
     if RETRY_ACTIVE.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
@@ -330,10 +343,10 @@ fn schedule_com_sync(controls: Vec<(String, i32)>, synced: bool) {  // 调度函
             thread::sleep(Duration::from_millis(delay_ms));         // 等待窗口恢复
             let snapshot = {                                        // 取出当前期望值
                 let desired = DESIRED.lock().unwrap_or_else(|e| e.into_inner()); // 加锁
-                desired.as_ref().map(|d| (d.controls.clone(), d.synced)) // 克隆快照
+                desired.as_ref().map(|d| (d.spec.clone(), d.synced)) // 克隆快照
             };                                                      // 释放锁
-            let Some((controls, false)) = snapshot else { break; }; // 已同步或无期望值则退出
-            match dts_com::apply_all(&controls) {                   // 单次会话下发全部模式
+            let Some((spec, false)) = snapshot else { break; };     // 已同步或无期望值则退出
+            match dts_com::apply_like_ngenuity(&spec) {             // NGENUITY 同源完整下发
                 Ok(report) if report.complete() => {                // 全部成功
                     let mut desired = DESIRED.lock().unwrap_or_else(|e| e.into_inner()); // 加锁
                     if let Some(d) = desired.as_mut() { d.synced = true; } // 标记完成
@@ -348,40 +361,32 @@ fn schedule_com_sync(controls: Vec<(String, i32)>, synced: bool) {  // 调度函
     });                                                             // 线程结束
 }                                                                   // schedule_com_sync 结束
 
-/// 将补丁写入全部 DTS 运行模式注册表，再经官方 COM 即时通知音频链。               // 注册表为权威真源，COM 瞬态失败自动补发
+/// 将补丁写入全部 DTS 运行模式注册表，再按 NGENUITY 时序经官方 COM 激活并下发。   // 注册表持久化 + COM 实时通知
 pub fn apply(patch: &DtsPatch) -> Result<DtsState, String> {        // 写入函数
-    let (path, _) = locate_apo_key().ok_or_else(|| "未检测到 HyperX Cloud Alpha Wireless 的 DTS APO 驱动，请先在 NGENUITY 中安装 DTS 音频驱动".to_string())?; // 定位
+    let (path, guid) = locate_apo_key().ok_or_else(|| "未检测到 HyperX Cloud Alpha Wireless 的 DTS APO 驱动，请先在 NGENUITY 中安装 DTS 音频驱动".to_string())?; // 定位
     let k = open_key(&path, KEY_READ.0 | KEY_SET_VALUE.0).ok_or_else(|| "DTS APO 键无写权限，请点击「授权音频控制」完成一次管理员授权".to_string())?; // 打开可写键
-    let result = (|| -> Result<Vec<(String, i32)>, String> {        // 作用域用于确保关闭键；返回待下发控件
+    let result = (|| -> Result<dts_com::AudioApplySpec, String> {   // 作用域用于确保关闭键；返回完整下发请求
         if let Some(gains) = &patch.gains_db {                      // 提前校验 10 段增益
             if gains.len() != EQ_BANDS { return Err(format!("均衡器需要 {EQ_BANDS} 段增益")); } // 段数校验
         }                                                           // 判断结束
-        let mut public_controls: Vec<(String, i32)> = Vec::new();   // 通过 COM 实时下发的公开控件
-        if let Some(on) = patch.eq_enabled {                        // EQ 开关
-            public_controls.push(("SFX:Eagle-GEQ Enable".into(), on as i32)); // COM 实时下发
-        }                                                           // 判断结束
-        if let Some(gains) = &patch.gains_db {                      // 10 段增益
-            for (i, g) in gains.iter().enumerate() {                // 逐段下发
-                let name = format!("SFX:Eagle-GEQ Band{i} Gain");   // 参数名
-                let v = gain_str(*g);                               // 整数 dB 字符串
-                public_controls.push((name, v.parse::<i32>().unwrap_or(0))); // COM 实时下发
-            }                                                       // 循环结束
-        }                                                           // 判断结束
-        let needs_notify = patch.dts_enabled.is_some();             // 是否仅改了非公开 TBHDX 控件
-        if public_controls.is_empty() && !needs_notify { return Ok(Vec::new()); } // 无变更直接返回
-        if public_controls.is_empty() {                             // 仅 TBHDX 变更时下发当前 EQ 开关触发 APO 重载
-            let curr_raw = read_binary(k, "DtsApoCurrOpMode").unwrap_or_default(); // 当前模式块
-            let curr_entries_parsed = parse_block(&curr_raw);       // 解析当前模式块（延长借用生命周期）
-            let curr_mode = get_value(&curr_entries_parsed, "APO4-Operating Mode").unwrap_or("APO4-Game1"); // 模式名
-            let curr_entries = read_binary(k, &format!("ApoOpMode:{curr_mode}/APO4-Headphone")).unwrap_or_default(); // 当前参数块
-            let geq_on = get_value(&parse_block(&curr_entries), "SFX:Eagle-GEQ Enable") == Some("1"); // 当前 EQ 开关
-            public_controls.push(("SFX:Eagle-GEQ Enable".into(), geq_on as i32)); // 通知用控件
-        }                                                           // 判断结束
+        let curr = read_state();                                    // 读取当前真源状态（合并未变更字段）
+        let eq_enabled = patch.eq_enabled.unwrap_or(curr.eq_enabled); // 最终 EQ 开关
+        let gains_db = patch.gains_db.clone().unwrap_or(curr.gains_db); // 最终 10 段 dB
+        let dts_enabled = patch.dts_enabled.unwrap_or(curr.dts_enabled); // 最终 DTS 开关
+        let spec = dts_com::AudioApplySpec {                        // 构造 NGENUITY 同源请求
+            endpoint_guid: guid.clone(),                            // 端点 GUID
+            eq_enabled,                                             // EQ 开关
+            gains_db: gains_db.clone(),                             // 10 段 dB
+            dts_enabled,                                            // DTS 空间音效
+        };                                                          // 请求结束
         // 确保 APO 总处理已开启：绝不做 0→1 切换（会让 DTS 服务把指针值写回该字段并导致音频链旁路）
         if let Some(g) = read_binary(k, "DtsApoGlobal") {           // 读取全局块
             let mut global = parse_block(&g);                       // 解析
             if set_value(&mut global, "APO4-Process Enable", "1") { // 总开关原本异常
                 write_binary(k, "DtsApoGlobal", &build_block(&global))?; // 修正为 "1"
+            }                                                       // 判断结束
+            if set_value(&mut global, "APO4-Auto Content Mode Enable", "0") { // 关闭自动内容模式（NGENUITY 同源）
+                write_binary(k, "DtsApoGlobal", &build_block(&global))?; // 写回
             }                                                       // 判断结束
         }                                                           // 读取结束
         // 第一步：注册表先行持久化到全部 7 个模式，彻底解耦于 COM 控件集的瞬态可用性
@@ -391,40 +396,66 @@ pub fn apply(patch: &DtsPatch) -> Result<DtsState, String> {        // 写入函
             let Some(raw) = read_binary(k, &mode_value) else { continue }; // 块不存在时等待 COM 补建
             let mut entries = parse_block(&raw);                    // 解析
             let mut changed = false;                                // 当前块变更标记
-            if let Some(on) = patch.eq_enabled {                    // EQ 开关
-                changed |= set_value(&mut entries, "SFX:Eagle-GEQ Enable", if on { "1" } else { "0" }); // 写开关
-            }                                                       // 判断结束
-            if let Some(gains) = &patch.gains_db {                  // 10 段增益
-                for (i, g) in gains.iter().enumerate() {            // 逐段写入
-                    let name = format!("SFX:Eagle-GEQ Band{i} Gain"); // 参数名
-                    changed |= set_value(&mut entries, &name, &gain_str(*g)); // 写整数 dB
-                }                                                   // 循环结束
-            }                                                       // 判断结束
-            if let Some(on) = patch.dts_enabled {                   // DTS Headphone:X（非公开控件，仅注册表）
-                changed |= set_value(&mut entries, "SFX:Eagle-TBHDX Enable", if on { "1" } else { "0" }); // 写空间音效
+            changed |= set_value(&mut entries, "SFX:Eagle-GEQ Enable", if eq_enabled { "1" } else { "0" }); // EQ 开关
+            for (i, g) in gains_db.iter().enumerate() {             // 逐段写入
+                let name = format!("SFX:Eagle-GEQ Band{i} Gain");   // 参数名
+                changed |= set_value(&mut entries, &name, &gain_str(*g)); // 写 0.1 dB 刻度整数
+            }                                                       // 循环结束
+            if get_value(&entries, "SFX:Eagle-TBHDX Enable").is_some() { // 仅该模式公开 TBHDX 控件
+                changed |= set_value(&mut entries, "SFX:Eagle-TBHDX Enable", if dts_enabled { "1" } else { "0" }); // 空间音效
             }                                                       // 判断结束
             if changed { write_binary(k, &mode_value, &build_block(&entries))?; } // 有变化才写回
         }                                                           // 循环结束
-        Ok(public_controls)                                         // 返回待 COM 下发控件
+        // 同步当前运行模式指针：NGENUITY 的 DTS 开关实际切换 Game1↔Game2
+        let target_mode = if dts_enabled { "APO4-Game2" } else { "APO4-Game1" }; // 目标模式
+        if let Some(raw) = read_binary(k, "DtsApoCurrOpMode") {     // 读取当前模式块
+            let mut entries = parse_block(&raw);                    // 解析
+            if set_value(&mut entries, "APO4-Operating Mode", target_mode) { // 模式需要切换
+                write_binary(k, "DtsApoCurrOpMode", &build_block(&entries))?; // 写回
+            }                                                       // 判断结束
+        }                                                           // 判断结束
+        Ok(spec)                                                    // 返回待 COM 下发请求
     })();                                                           // 执行结束
     unsafe { let _ = RegCloseKey(k); }                                      // 关闭键
-    let controls = result?;                                         // 传播注册表写入错误
-    if !controls.is_empty() {                                       // 需要通知音频引擎
-        match dts_com::apply_all(&controls) {                       // 单次 COM 会话下发全部模式
-            Ok(report) => {                                         // 统计结果
-                if !report.complete() {                             // 部分模式瞬态不可用
-                    log::warn!("DTS COM partially applied, pending {:?}: {}", report.failed_modes, report.errors.join("; ")); // 日志
-                }                                                   // 判断结束
-                schedule_com_sync(controls, report.complete());     // 登记期望值并按需补发
-            }                                                       // 成功会话结束
-            Err(e) => {                                             // COM 会话整体不可用
-                log::warn!("DTS COM apply failed, will retry: {e}"); // 日志
-                schedule_com_sync(controls, false);                 // 启动后台补发
-            }                                                       // 失败分支结束
-        }                                                           // match 结束
-    }                                                               // 判断结束
+    let spec = result?;                                             // 传播注册表写入错误
+    match dts_com::apply_like_ngenuity(&spec) {                     // NGENUITY 同源单次 COM 会话激活并下发
+        Ok(report) => {                                             // 统计结果
+            if !report.complete() {                                 // 部分模式瞬态不可用
+                log::warn!("DTS COM partially applied, pending {:?}: {}", report.failed_modes, report.errors.join("; ")); // 日志
+            }                                                       // 判断结束
+            schedule_com_sync(spec.clone(), report.complete());     // 登记期望值并按需补发
+        }                                                           // 成功会话结束
+        Err(e) => {                                                 // COM 会话整体不可用
+            log::warn!("DTS COM apply failed, will retry: {e}");    // 日志
+            schedule_com_sync(spec.clone(), false);                 // 启动后台补发
+        }                                                           // 失败分支结束
+    }                                                               // match 结束
+    *LAST_APPLIED.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), spec)); // 记录已应用期望值
     Ok(read_state())                                                // 返回最新注册表状态
 }                                                                   // apply 结束
+
+/// 漂移守卫：若 NGENUITY 或 DTS 服务回写覆盖了我们的 EQ/DTS，自动按最近一次期望值恢复。 // 由 GET /api/eq 低频调用
+pub fn ensure_applied() {                                           // 守卫函数
+    let snapshot = {                                                // 取出最近一次已应用期望值
+        let guard = LAST_APPLIED.lock().unwrap_or_else(|e| e.into_inner()); // 加锁
+        guard.as_ref().map(|(t, s)| (t.elapsed(), s.clone()))       // 克隆快照与经过时长
+    };                                                              // 释放锁
+    let Some((elapsed, spec)) = snapshot else { return; };          // 尚无下发记录
+    if elapsed < Duration::from_secs(2) { return; }                 // 避免与刚完成的下发重复竞争
+    let curr = read_state();                                        // 读取当前真源
+    let same = curr.eq_enabled == spec.eq_enabled                   // EQ 开关一致
+        && curr.dts_enabled == spec.dts_enabled                     // DTS 模式一致
+        && curr.gains_db.len() == spec.gains_db.len()               // 段数一致
+        && curr.gains_db.iter().zip(spec.gains_db.iter()).all(|(a, b)| (a - b).abs() < 0.05); // 10 段增益一致
+    if same { return; }                                             // 未被覆盖则直接返回
+    log::info!("检测到 DTS EQ/DTS 状态漂移，自动按 WinHyperX 设定恢复"); // 日志
+    let patch = DtsPatch {                                          // 构造恢复补丁
+        eq_enabled: Some(spec.eq_enabled),                          // EQ 开关
+        gains_db: Some(spec.gains_db),                              // 10 段增益
+        dts_enabled: Some(spec.dts_enabled),                        // DTS 开关
+    };                                                              // 补丁结束
+    if let Err(e) = apply(&patch) { log::warn!("漂移恢复失败: {e}"); } // 静默恢复，不弹错误
+}                                                                   // ensure_applied 结束
 
 /// 为当前用户授予该 DTS APO 键的读写权限（须以管理员权限调用）。                 // 一次授权后 WinHyperX 普通权限即可免 UAC 实时调 EQ/DTS
 pub fn grant_access() -> Result<(), String> {                       // 授权函数（已可写则幂等，否则补写 ACL）

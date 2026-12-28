@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later                      // 开源许可证声明
-// DTS APO4 官方 COM 控制通道（与 HyperX NGENUITY 同一套实时接口）。           // 位于 C:\Windows\System32\DTS\HP\APO4x\dtscnt64.dll
-// 在单次 COM 会话内遍历全部运行模式下发公开控件；                            // 控件集存在瞬态不可用窗口，逐项容错而非整体中止
+// DTS APO4 官方 COM 控制通道：与 HyperX NGENUITY 2.39 同源同序实现。      // 位于 C:\Windows\System32\DTS\HP\APO4x\dtscnt64.dll
+// 反汇编 NGenuity2Helper.exe (HeadsetDTSHeadset.cs) 得到真实链路：        // BindAPO → SetCurrentOperationMode → SetSFXGEQEnabled → SetSFXGEQBands
+// InitializeSystem("") + GetEndpointFromDevice(GUID) + 关闭自动内容模式 +   // 显式 set_OpMode + 每个控件写入后 Sleep(10ms)
 
 use std::ffi::c_void;                                              // COM 裸接口指针
 use std::sync::Mutex;                                              // 串行化 COM 会话，避免并发 InitializeSystem 竞争
+use std::thread;                                                   // 控件间 10ms 节拍（NGENUITY 同源）
+use std::time::Duration;                                           // 节拍时长
 use windows::core::{BSTR, GUID};                                   // COM 字符串与 GUID
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED}; // COM 初始化
 
@@ -19,7 +22,7 @@ extern "system" {                                                  // 裸 COM �
     ) -> i32;                                                      // HRESULT
 }                                                                  // 声明结束
 
-/// DTS APO 控制器 coclass：{7766EC50-C2D3-466F-BC7A-9C339C5908A2}。          // 由 dtscnt64.dll 注册
+/// DTS APO 控制器 coclass：{7766EC50-C2D3-466F-BC7A-9C339C5908A2}。      // NGENUITY BindAPO 使用同一 CLSID
 const CLSID_DTS_APO_SYSTEM: GUID = GUID::from_values(
     0x7766ec50, 0xc2d3, 0x466f, [0xbc, 0x7a, 0x9c, 0x33, 0x9c, 0x59, 0x08, 0xa2],
 );
@@ -27,13 +30,15 @@ const CLSID_DTS_APO_SYSTEM: GUID = GUID::from_values(
 const IID_DTS_APO_SYSTEM: GUID = GUID::from_values(
     0x7a00e0ca, 0x5b10, 0x4f6d, [0x8c, 0x20, 0xed, 0x4a, 0x1a, 0x28, 0x8f, 0x32],
 );
+/// IDTSAPOControlEnumerator2：{92D2EF95-D0F3-4823-8AA3-CA62D2DF4267}。        // NGENUITY 显式 QI 到此接口
+const IID_CONTROL_ENUM2: GUID = GUID::from_values(
+    0x92d2ef95, 0xd0f3, 0x4823, [0x8a, 0xa3, 0xca, 0x62, 0xd2, 0xdf, 0x42, 0x67],
+);
 /// IDTSEndpointInfo4：{35468599-8192-4F61-A766-91DB9EC5F9F2}。                // 端点 APO 总开关
 const IID_ENDPOINT_INFO4: GUID = GUID::from_values(
     0x35468599, 0x8192, 0x4f61, [0xa7, 0x66, 0x91, 0xdb, 0x9e, 0xc5, 0xf9, 0xf2],
 );
-/// dtsapo64.dll 的绝对路径（InitializeSystem 参数）。                          // NGENUITY 传入同一路径
-const APO_DLL: &str = r"C:\Windows\System32\DTS\HP\APO4x\dtsapo64.dll";
-/// 目标耳机名称片段（按 FriendlyName 匹配）。                                  // 避免误改其他 DTS 设备
+/// 目标耳机名称片段（FriendlyName 兜底匹配）。                                  // GUID 匹配优先
 const HEADSET_MATCH: &str = "HyperX Cloud Alpha Wireless";
 /// 支持 GEQ 的全部 DTS 运行模式（不含 APO4-Off 旁路模式）。                    // Windows 按音频流类别选择模式，必须全部同步
 pub const EQ_MODES: &[&str] = &[                                   // 模式表
@@ -42,6 +47,15 @@ pub const EQ_MODES: &[&str] = &[                                   // 模式表
 ];                                                                 // 模式表结束
 /// 全局 COM 锁：任何时刻只允许一个 DTS APO 会话初始化与下发。                   // 防止前台写入与后台补发互相打断
 static COM_LOCK: Mutex<()> = Mutex::new(());                       // 静态锁
+
+/// 一次完整 NGENUITY 同源音频下发请求。                                        // 由 eq.rs 构造
+#[derive(Clone, Debug)]
+pub struct AudioApplySpec {                                        // 请求结构
+    pub endpoint_guid: String,                                     // 音频端点 GUID（GetEndpointFromDevice）
+    pub eq_enabled: bool,                                          // SFX:Eagle-GEQ Enable
+    pub gains_db: Vec<f32>,                                        // 10 段 dB（写入时 ×10）
+    pub dts_enabled: bool,                                         // true→APO4-Game2；false→APO4-Game1
+}                                                                  // 结构结束
 
 /// 一次批量下发的结果统计（供调用方决定是否启动后台补发）。                     // 不把瞬态失败包装成错误中断
 #[derive(Clone, Debug, Default)]
@@ -61,7 +75,7 @@ impl ComApplyReport {                                              // 辅助方�
 struct ComPtr(*mut c_void);                                        // 裸指针
 
 impl ComPtr {                                                      // 方法
-    /// 从 vtable 取出第 idx 个函数并调用（自实现轻量 COM 分派）。                 // idx=0 QI, 1 AddRef, 2 Release, ≥3 接口方法
+    /// 从 vtable 取出第 idx 个函数并调用（self 作为第一参数）。                 // idx=0 QI, 1 AddRef, 2 Release, ≥3 接口方法
     unsafe fn call<T>(&self, idx: usize) -> T {                    // 泛型函数指针
         let vtable = *(self.0 as *const *const *const c_void);     // 对象首 8 字节是 vtable 指针
         let slot = *vtable.add(idx);                               // 读取槽位
@@ -96,14 +110,14 @@ fn read_bstr(bstr: &BSTR) -> String {                              // 读取函�
     String::from_utf16_lossy(bstr)                                 // 解码
 }                                                                  // read_bstr 结束
 
-/// 连接 DTS APO4 并取得目标耳机端点的全部运行模式。                             // 仅初始化一次系统，避免每个模式重建控件集
-unsafe fn connect_modes() -> Result<Vec<(String, ComPtr)>, String> { // 连接函数
+/// NGENUITY BindAPO：InitializeSystem("") + GetEndpointFromDevice(device_id)。 // 空串参数让 DTS 服务按已注册 APO 初始化
+unsafe fn connect_endpoint(guid: &str) -> Result<(ComPtr, Vec<(String, ComPtr)>), String> { // 连接函数
     let mut sys = ComPtr(std::ptr::null_mut());                    // IDTSAPOSystem
     let hr = com_create_instance(                                  // 创建 DTS 系统对象
         &CLSID_DTS_APO_SYSTEM, std::ptr::null_mut(), 1, &IID_DTS_APO_SYSTEM, &mut sys.0,
     );
     if hr < 0 { return Err(format!("创建 DTS 控制器失败: {hr:#x}")); } // 失败
-    let path = BSTR::from(APO_DLL);                                // APO DLL 路径 BSTR
+    let path = BSTR::from("");                                     // NGENUITY 传空串而非 DLL 路径
     let init: unsafe extern "system" fn(*mut c_void, *const u16) -> i32 = sys.call(4); // InitializeSystem
     let hr = init(sys.0, path.as_ptr());                           // 初始化所有 APO
     if hr < 0 { return Err(format!("InitializeSystem 失败: {hr:#x}")); } // 失败
@@ -113,21 +127,31 @@ unsafe fn connect_modes() -> Result<Vec<(String, ComPtr)>, String> { // 连接�
     let hr = f(sys.0, &mut enum_ptr.0);                            // 枚举端点
     if hr < 0 { return Err(format!("EnumerateDTSEndpoints 失败: {hr:#x}")); } // 失败
 
-    let target = loop {                                            // 遍历所有端点
-        let mut ep = ComPtr(std::ptr::null_mut());                 // IDTSEndpointInfo
+    // 首选 NGENUITY 同源的 GetEndpointFromDevice（slot 5），按端点 GUID 精确匹配
+    let mut target = ComPtr(std::ptr::null_mut());                 // IDTSEndpointInfo
+    if !guid.is_empty() {                                          // 有 GUID 时精确查找
+        let dev = BSTR::from(guid);                                // 设备 ID BSTR
+        let f: unsafe extern "system" fn(*mut c_void, *const u16, *mut *mut c_void) -> i32 =
+            enum_ptr.call(5);                                      // GetEndpointFromDevice
+        let _ = f(enum_ptr.0, dev.as_ptr(), &mut target.0);        // 查找
+    }                                                              // 判断结束
+    if target.0.is_null() {                                        // GUID 未命中时按 FriendlyName 兜底
         let f: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 = enum_ptr.call(3); // Next
-        let hr = f(enum_ptr.0, &mut ep.0);                         // 取下一个
-        if hr < 0 { return Err(format!("枚举 DTS 端点失败: {hr:#x}")); } // 失败
-        if ep.0.is_null() { return Err("未找到支持 DTS APO4 的耳机端点".into()); } // 结束
-        let mut name = BSTR::default();                            // FriendlyName BSTR（Drop 自动释放）
-        let f: unsafe extern "system" fn(*mut c_void, *mut BSTR) -> i32 = ep.call(3); // FriendlyName
-        if f(ep.0, &mut name) == 0 {                               // 读取成功
-            let friendly = read_bstr(&name);                       // 解码（丢弃 BSTR 时释放）
-            if friendly.contains(HEADSET_MATCH) { break ep; }      // 命中耳机
-        }                                                          // 判断结束
-    };                                                             // 循环结束
+        loop {                                                     // 遍历端点
+            let mut ep = ComPtr(std::ptr::null_mut());             // 当前端点
+            let hr = f(enum_ptr.0, &mut ep.0);                     // 取下一个
+            if hr < 0 || ep.0.is_null() { break; }                 // 结束
+            let mut name = BSTR::default();                        // FriendlyName BSTR
+            let g: unsafe extern "system" fn(*mut c_void, *mut BSTR) -> i32 = ep.call(3); // FriendlyName
+            if g(ep.0, &mut name) == 0 && read_bstr(&name).contains(HEADSET_MATCH) {
+                target = ep;                                       // 命中耳机
+                break;                                             // 停止遍历
+            }                                                      // 判断结束
+        }                                                          // 循环结束
+    }                                                              // 兜底结束
+    if target.0.is_null() { return Err("未找到支持 DTS APO4 的耳机端点".into()); } // 无端点
 
-    // 端点级 APO 总开关：确保 APOOnOff=1，否则所有控件写入都不会进入音频链
+    // 端点级 APO 总开关：IDTSEndpointInfo4::APOOnOff getter=15 / setter=16
     if let Ok(info4) = target.query(&IID_ENDPOINT_INFO4) {         // 查询 v4 接口
         let mut on = 0i32;                                         // 当前开关
         let f: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 = info4.call(15); // APOOnOff getter
@@ -158,12 +182,18 @@ unsafe fn connect_modes() -> Result<Vec<(String, ComPtr)>, String> { // 连接�
         }                                                          // 判断结束
     }                                                              // 循环结束
     if out.is_empty() { return Err("未找到支持 GEQ 的 DTS 模式".into()); } // 无模式则报错
-    Ok(out)                                                        // 返回模式表
+    Ok((target, out))                                              // 返回端点与模式表
 }                                                                  // unsafe 结束
 
-/// 向单个模式写入一组公开控件（逐项容错，返回首个失败原因）。                     // 控件集瞬态缺失时不会中断其它模式
+/// 向单个模式写入一组控件（NGENUITY SetCurrentOperationModeControl / SetAllOperationModeControl）。 // 逐项容错 + 10ms 节拍
 unsafe fn write_mode(mode: &ComPtr, controls: &[(String, i32)]) -> Result<(), String> { // 写入函数
-    // 模式级 APO 总开关：APOEnable getter=slot6 / setter=slot7
+    // NGENUITY SetCurrentOperationMode：先关闭 Auto Content Mode，再确保模式级 APOEnable=1
+    let mut auto = 0i32;                                           // 当前自动内容模式
+    let f: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 = mode.call(8); // AutoContentModeEnable getter
+    if f(mode.0, &mut auto) == 0 && auto != 0 {                    // 自动模式开启
+        let f: unsafe extern "system" fn(*mut c_void, i32) -> i32 = mode.call(9); // AutoContentModeEnable setter
+        let _ = f(mode.0, 0);                                      // 关闭，防止按流类别重置 EQ
+    }                                                              // 判断结束
     let mut enabled = 0i32;                                        // 当前开关
     let f: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 = mode.call(6); // APOEnable getter
     if f(mode.0, &mut enabled) == 0 && enabled == 0 {              // 关闭状态
@@ -176,33 +206,44 @@ unsafe fn write_mode(mode: &ComPtr, controls: &[(String, i32)]) -> Result<(), St
         mode.call(3);                                              // DTSAPOControlEnumerator(type=0)
     let hr = f(mode.0, 0, &mut ce.0);                              // type 0 = 全量控件（含公开 EQ 控件）
     if hr < 0 { return Err(format!("DTSAPOControlEnumerator 失败: {hr:#x}")); } // 失败
+    let ce2 = ce.query(&IID_CONTROL_ENUM2)?;                       // NGENUITY 显式 QI 到 v2
     let mut last_err = String::new();                              // 记录最后一个失败项
     for (name, value) in controls {                                // 逐项写入
         let bname = BSTR::from(name.as_str());                     // 控件名 BSTR
         let mut ctrl = ComPtr(std::ptr::null_mut());               // IDTSAPOControl
         let f: unsafe extern "system" fn(*mut c_void, *const u16, *mut *mut c_void) -> i32 =
-            ce.call(4);                                            // GetControlFromName
-        let hr = f(ce.0, bname.as_ptr(), &mut ctrl.0);             // 查找控件
-        if hr < 0 || ctrl.0.is_null() {                            // 控件集瞬态不可用或未公开
+            ce2.call(3);                                           // IDTSAPOControlEnumerator2::GetControlFromName
+        let hr = f(ce2.0, bname.as_ptr(), &mut ctrl.0);            // 查找控件
+        if hr < 0 || ctrl.0.is_null() {                            // 控件集瞬态不可用或未公开（如 Game1 的 TBHDX）
             last_err = format!("控件 {name} 不可用（{hr:#x}）");    // 记录原因
             continue;                                              // 继续尝试下一控件
         }                                                          // 判断结束
         let f: unsafe extern "system" fn(*mut c_void, i32) -> i32 = ctrl.call(8); // Value setter
         let hr = f(ctrl.0, *value);                                // 写入控制值（实时通知 APO 并落盘）
         if hr < 0 { last_err = format!("写入 {name}={value} 失败（{hr:#x}）"); } // 记录失败
+        thread::sleep(Duration::from_millis(10));                  // NGENUITY SetCurrentOperationModeControl 每次写入后 Sleep(10)
     }                                                              // 循环结束
     if last_err.is_empty() { Ok(()) } else { Err(last_err) }       // 有失败则返回原因
 }                                                                  // write_mode 结束
 
-/// 在单次 COM 会话内把控件写入全部 EQ 模式。                                    // 返回逐模式成败统计，失败项由调用方后台补发
-pub fn apply_all(controls: &[(String, i32)]) -> Result<ComApplyReport, String> { // 入口
+/// 按 NGENUITY 完整时序在单次 COM 会话内激活并下发全部 EQ 模式与目标 OpMode。   // 入口
+pub fn apply_like_ngenuity(spec: &AudioApplySpec) -> Result<ComApplyReport, String> { // 入口
     let _guard = COM_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // 串行化所有 COM 会话
     let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok(); // 初始化 MTA COM
     let result = (|| -> Result<ComApplyReport, String> {            // 作用域确保释放
-        let modes = unsafe { connect_modes()? };                   // 连接一次，取全部模式
+        let (endpoint, modes) = unsafe { connect_endpoint(&spec.endpoint_guid) }?; // 绑定端点（一次会话）
+        // 按 NGENUITY ApplyEQBands: gained_int = (int)(gain_db * 100.0)，即 0.1 dB 刻度
+        let mut controls: Vec<(String, i32)> = Vec::new();         // 待下发控件
+        controls.push(("SFX:Eagle-GEQ Enable".into(), spec.eq_enabled as i32)); // EQ 开关
+        for (i, g) in spec.gains_db.iter().take(10).enumerate() {  // 10 段增益
+            let raw = (g.clamp(-15.0, 15.0) * 10.0).round() as i32; // dB → 0.1 dB（控件范围 ±150）
+            controls.push((format!("SFX:Eagle-GEQ Band{i} Gain"), raw)); // 写入值
+        }                                                          // 循环结束
+        controls.push(("SFX:Eagle-TBHDX Enable".into(), spec.dts_enabled as i32)); // 空间音效（部分模式不公开，逐项容错）
+
         let mut report = ComApplyReport::default();                // 统计结果
         for (name, mode) in &modes {                               // 逐模式下发
-            match unsafe { write_mode(mode, controls) } {          // 尝试写入该模式
+            match unsafe { write_mode(mode, &controls) } {         // 尝试写入该模式
                 Ok(()) => report.ok_modes += 1,                    // 成功计数
                 Err(e) => {                                        // 该模式暂不可用
                     report.failed_modes.push(name.clone());        // 记入待补发列表
@@ -210,8 +251,31 @@ pub fn apply_all(controls: &[(String, i32)]) -> Result<ComApplyReport, String> {
                 }                                                  // 失败分支结束
             }                                                      // match 结束
         }                                                          // 循环结束
+
+        // NGENUITY SetAPOEnabled：DTS 开→APO4-Game2，关→APO4-Game1，并显式 endpoint.OpMode = mode
+        let target_suffix = if spec.dts_enabled { "APO4-Game2" } else { "APO4-Game1" }; // 目标模式
+        if let Some((_, active)) = modes.iter().find(|(n, _)| n.contains(target_suffix)) { // 查找目标模式
+            unsafe {                                               // COM vtable 调用
+                let get: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                    endpoint.call(9);                              // get_OpMode
+                let mut current = std::ptr::null_mut();            // 当前模式指针
+                let same = get(endpoint.0, &mut current) == 0 && current == active.0; // 是否已激活
+                if !same {                                         // 需要切换
+                    let set: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32 =
+                        endpoint.call(8);                          // set_OpMode
+                    let hr = set(endpoint.0, active.0);            // 激活目标模式（NGENUITY 关键步骤）
+                    if hr < 0 { report.errors.push(format!("set_OpMode({target_suffix}) 失败: {hr:#x}")); } // 记录失败
+                    thread::sleep(Duration::from_millis(10));      // NGENUITY Sleep(10)
+                }                                                  // 判断结束
+                // NGENUITY SetSFXGEQEnabled / SetAPOEnabled：EQ 与空间音效均关时关闭模式级 APOEnable
+                if !spec.eq_enabled && !spec.dts_enabled {         // 全部关闭
+                    let f: unsafe extern "system" fn(*mut c_void, i32) -> i32 = active.call(7); // APOEnable setter
+                    let _ = f(active.0, 0);                        // 关闭 APO（与 NGENUITY 一致）
+                }                                                  // 判断结束
+            }                                                      // unsafe 结束
+        }                                                          // 判断结束
         Ok(report)                                                 // 返回统计
     })();                                                          // 执行结束
     if initialized { unsafe { CoUninitialize(); } }                // 反初始化（RPC_E_CHANGED_MODE 时不调用）
     result                                                         // 返回结果
-}                                                                  // apply_all 结束
+}                                                                  // apply_like_ngenuity 结束
