@@ -211,11 +211,13 @@ fn App() -> impl IntoView {                                         // 组件函
     };                                                              // send_headset 结束
 
     // 保存 EQ 与 DTS 设置（直写 DTS APO4 注册表，与 NGENUITY 实时同步）。        // 拖动条松开、预设或开关点击时调用
+    static EQ_SAVE_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0); // 写入序号，丢弃乱序旧响应
     let save_eq = move |enabled: bool, gains: Vec<f32>, preset: String, dts: bool| { // 闭包
+        let seq = EQ_SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1; // 递增序号
         let dto = EqDto {                                           // 构造 DTO
             enabled,                                                // EQ 开关
             preamp_db: -6.0,                                        // 兼容字段（DTS APO 不使用）
-            gains_db: gains,                                        // 10 段增益
+            gains_db: gains.clone(),                                // 10 段增益（保留副本供响应比对）
             preset,                                                 // 预设名
             dts_enabled: dts,                                       // DTS Headphone:X 开关
             dts_available: false,                                   // 只读字段由服务端回填
@@ -226,10 +228,24 @@ fn App() -> impl IntoView {                                         // 组件函
         let body = serde_json::to_string(&dto).unwrap_or_default(); // 序列化
         let n = notify;                                             // 提示
         let e = set_eq;                                             // EQ 状态写句柄
+        let eg = set_eq_gains; let ee = set_eq_enabled;             // 表单写句柄
+        let de = set_dts_enabled; let pr = set_eq_preset;           // 更多表单写句柄
         spawn_local(async move {                                    // 异步保存
             match api_call::<EqDto>("api/eq", "PUT", Some(&body)).await { // PUT
                 Ok(v) => {                                          // 成功
-                    e.set(Some(v)); n("DTS 音频设置已生效".to_string()); // 更新并提示
+                    if seq == EQ_SAVE_SEQ.load(std::sync::atomic::Ordering::Relaxed) { // 仅采纳最新一次响应
+                        let accepted = v.gains_db.len() == gains.len() // 段数一致
+                            && v.gains_db.iter().zip(gains.iter()).all(|(a, b)| (a - b).abs() < 0.05); // 真值与本次下发一致
+                        if accepted {                               // 仅一致时用服务端真值校准表单
+                            eg.set(v.gains_db.clone());             // 同步滑块
+                            ee.set(v.enabled);                      // 同步 EQ 开关
+                            de.set(v.dts_enabled);                  // 同步 DTS 开关
+                            pr.set(v.preset.clone());               // 同步预设高亮
+                            e.set(Some(v)); n("DTS 音频设置已生效".to_string()); // 更新并提示
+                        } else {                                    // 服务仍在异步同步旧缓存
+                            n("音频参数同步中，将自动完成".to_string()); // 保留用户选择，不回退滑块
+                        }                                           // 判断结束
+                    }                                               // 判断结束
                 }                                                   // 成功结束
                 Err(err) => n(format!("应用音频设置失败：{err}")),    // 失败
             }                                                       // 匹配结束
@@ -453,7 +469,7 @@ fn App() -> impl IntoView {                                         // 组件函
                                         }).collect_view()}          // 10 段结束
                                     </div>                          // 滑块列表结束
                                     <Show when=move || toast.get().contains("失败") fallback=|| ()> // 仅失败时局部提示
-                                        <div class="sub" style="margin-top:8px; color:var(--green);">{move || toast.get()}</div> // 错误文案
+                                        <div class="sub" style="margin-top:8px; color:#ff5c6c;">{move || toast.get()}</div> // 错误文案（红色醒目）
                                     </Show>                         // 局部提示结束
                                 </Show>                             // EQ 控件结束
                             }                                       // 视图结束

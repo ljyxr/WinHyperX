@@ -109,8 +109,10 @@ NGENUITY 的 10 段 EQ 与 DTS Headphone:X 空间音效均由 `DtsHPXV2Apo4Servi
    - `SFX:Eagle-TBHDX Enable` = `0/1`：DTS Headphone:X 空间音效开关
    - `DtsApoGlobal` / `APO4-Process Enable` = `1`：APO 总开关（禁止做 `0→1` 注册表切换，否则 DTS 服务可能把指针值写回该字段并导致音频链旁路）
 3. **注册表先行**：每次调节先把 EQ 开关、10 段增益与 `SFX:Eagle-TBHDX Enable` 同步写入全部 7 个模式的 `ApoOpMode:<mode>/APO4-Headphone` 参数块（Windows 会按音频流类别在 `APO4-Music / Movie / Voice / Game1 / Game2 / Game3 / Custom Audio` 间切换模式，只写当前模式会导致播放音乐或游戏时 EQ 失效）。
-4. 再通过 `dtscnt64.dll` 的官方 COM 接口（`IDTSAPOSystem::InitializeSystem` → `EnumerateDTSEndpoints` → `IDTSOperatingMode::DTSAPOControlEnumerator` → `IDTSAPOControlEnumerator2::GetControlFromName` → `IDTSAPOControl::Value`）在**单次 COM 会话**内向全部模式下发公开控件，通知 `audiodg` 中已加载的 `dtsapo64.dll` 即时重载参数。
-   - DTS 控件的枚举集在音频引擎重建 APO 时会短暂返回「找不到元素」；因此 COM 下发逐模式逐控件容错，**不因某个模式瞬态不可用而中断整次请求**，并在后台按 0.4/1/2/4/8 秒退避自动补发，直至 7 个模式全部同步成功。
+4. 再通过 `dtscnt64.dll` 的官方 COM 接口向当前活动 `OpMode` 下发公开控件：`IDTSAPOSystem::InitializeSystem("")` → `EnumerateDTSEndpoints().GetEndpointFromDevice(GUID)` → `IDTSOperatingMode::DTSAPOControlEnumerator(0)` → `QueryInterface(IDTSAPOControlEnumerator2)` → `GetControlFromName` → `IDTSAPOControl::Value`（控件回读校验）。
+   - **常驻 COM 连接（与 NGENUITY 一致）**：`InitializeSystem` 与 `GetEndpointFromDevice` 只在常驻 STA 工作线程启动时执行一次，之后所有 EQ/预置切换复用同一 `_endpoint1` 连接。若每次切换都重建 COM 会话，`DtsHPXV2Apo4Service` 会在 0.3~0.6 秒后把旧缓存异步刷回活动模式与注册表，造成「手工调节有效、切换预置没变化」。
+   - `SetCurrentOperationMode` 顺序严格对齐 NGENUITY：关 `AutoContentModeEnable` → 开 `APOEnable` → **无条件** `set_OpMode(目标模式)` → `Sleep(10ms)`；每个控件写入都重新读取当前 `OpMode` 与 v2 枚举器并 Sleep(10ms)，回读不一致时立即重写。
+   - 控件集在音频引擎重建 APO 时会短暂返回「找不到元素」；因此 COM 下发逐控件容错，并在后台按 0.4/1/2/4/8 秒退避自动补发。
    - `SFX:Eagle-TBHDX Enable` 属于非公开控件，持久化写注册表后以当前 EQ 开关值触发 APO 通知；若通知时控件集尚不可用，同样由后台补发完成。
 4. 启动时只反向读取真源同步界面，不覆盖用户已有设置；权限不足时点击「授权音频控制（仅一次）」通过 `ShellExecuteW("runas")` + `SW_HIDE` 静默提权补写 ACL，不弹命令行窗口。
 
