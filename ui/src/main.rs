@@ -257,10 +257,6 @@ fn App() -> impl IntoView {                                         // 组件函
                 }}                                                  // 徽章结束
             </header>                                               // 头部结束
 
-            <Show when=move || !toast.get().is_empty() fallback=|| ()> // 有提示才渲染
-                <div class="notice" style="margin:0 0 14px; color:var(--text);">{move || toast.get()}</div> // 提示条
-            </Show>
-
             <nav class="tabs">                                      // 四个标签页
                 <button class="tab" class:active=move || tab.get() == 0 on:click=move |_| set_tab.set(0)>"概述"</button> // 概述
                 <button class="tab" class:active=move || tab.get() == 1 on:click=move |_| set_tab.set(1)>"电源与音频"</button> // 电源与音频
@@ -375,24 +371,9 @@ fn App() -> impl IntoView {                                         // 组件函
                             let standalone = e.as_ref().map(|v| v.standalone).unwrap_or(true); // 是否未检测到 DTS APO4
                             let available = e.as_ref().map(|v| v.dts_available).unwrap_or(false); // 是否检测到 DTS APO
                             let authorized = e.as_ref().map(|v| v.dts_authorized).unwrap_or(false); // 是否已授权
-                            let mode = e.as_ref().map(|v| v.operating_mode.clone()).unwrap_or_default(); // 当前模式
                             view! {                                 // 视图
-                                <div class="notice">                // 驱动状态提示
-                                    <strong>{if standalone { "未检测到 DTS APO4：" } else { "DTS APO4 已连接：" }}</strong> // 标题
-                                    {if standalone {
-                                        "耳机 HID 控制、电量与低电量提醒均正常；均衡器与 DTS 空间音效需要 NGENUITY DTS APO4 驱动，当前不可用。".to_string()
-                                    } else if authorized {
-                                        format!("当前模式 {mode} · 调节直接写入驱动并即时生效")
-                                    } else {
-                                        "已检测到，需授权一次才能调节".to_string()
-                                    }} // 状态文案
-                                    <Show when=move || !standalone fallback=|| ()> // 仅驱动可用时显示冲突提示
-                                        <br/>                       // 换行
-                                        "与 NGENUITY 共用同一套参数，请勿再安装 Equalizer APO 等冲突软件。" // 说明
-                                    </Show>                         // 条件结束
-                                </div>                              // 提示结束
                                 <Show when=move || available && !authorized fallback=|| ()> // 未授权时显示按钮
-                                    <button class="btn primary" style="margin-top:10px;" on:click=move |_| { // 授权按钮
+                                    <button class="btn primary" style="margin-bottom:10px;" on:click=move |_| { // 授权按钮
                                         let n = notify;             // 提示
                                         spawn_local(async move {    // 异步请求
                                             match api_call::<Empty>("api/eq/configure", "POST", None).await { // 请求授权
@@ -471,6 +452,9 @@ fn App() -> impl IntoView {                                         // 组件函
                                             }                       // 视图结束
                                         }).collect_view()}          // 10 段结束
                                     </div>                          // 滑块列表结束
+                                    <Show when=move || toast.get().contains("失败") fallback=|| ()> // 仅失败时局部提示
+                                        <div class="sub" style="margin-top:8px; color:var(--green);">{move || toast.get()}</div> // 错误文案
+                                    </Show>                         // 局部提示结束
                                 </Show>                             // EQ 控件结束
                             }                                       // 视图结束
                         }}                                          // 状态渲染结束

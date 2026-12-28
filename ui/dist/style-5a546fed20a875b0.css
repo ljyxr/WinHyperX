@@ -625,7 +625,8 @@ input[type="range"] { width: 100%; accent-color: var(--green); }                
 .hx-status-item .v.on { color: var(--green); }
 .seg-row { display: flex; gap: 6px; flex-wrap: nowrap; }
 .seg-row .chip { flex: 1; text-align: center; }
-.eq-presets { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }                /* 预设芯片组 */
+.eq-presets { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 5px; margin-bottom: 14px; } /* 预设芯片组：一排 5 项 */
+.eq-presets .chip { padding: 7px 2px; font-size: 11px; white-space: nowrap; text-align: center; } /* 紧凑预设按钮 */
 .eq-row {
   display: grid;
   grid-template-columns: 58px 1fr 56px;

@@ -43,7 +43,7 @@ Win32 原生窗口 (WinHyperXDesktopApp, WebView2 按需创建/隐藏即释放)
    ▼
 Axum server ──► HyperXController ──► RealTransport ──► hid.dll (03F0:098D / 0xFF43:0202)
    │                  │                    └─ MockTransport (--simulate)
-   ├── eq.rs ─────────┼──► HKLM\SOFTWARE\DTS\APO\{endpoint_guid} ──► DtsHPXV2Apo4Service
+   ├── eq.rs + dts_com.rs ─► HKLM\SOFTWARE\DTS\APO\{endpoint_guid} + dtscnt64.dll COM 控件 ──► dtsapo64.dll / DtsHPXV2Apo4Service
    ├── tray.rs ───────┼──► 托盘菜单 / 双击打开 / 双击左键判定 / Win11 Toast
    └── monitor + battery-alert 线程
 ```
@@ -107,7 +107,8 @@ NGENUITY 的 10 段 EQ 与 DTS Headphone:X 空间音效均由 `DtsHPXV2Apo4Servi
    - `SFX:Eagle-GEQ Enable` = `0/1`：10 段均衡器开关
    - `SFX:Eagle-GEQ Band0..9 Gain` = `-12..12`：10 段整数 dB 增益
    - `SFX:Eagle-TBHDX Enable` = `0/1`：DTS Headphone:X 空间音效开关
-   - `DtsApoGlobal` / `APO4-Process Enable` = `0/1`：APO 总开关；写入后短暂 `0→1` 触发 APO 重载（与 NGENUITY 的 Turn APO Off/On 一致）
+   - `DtsApoGlobal` / `APO4-Process Enable` = `1`：APO 总开关（禁止做 `0→1` 注册表切换，否则 DTS 服务可能把指针值写回该字段并导致音频链旁路）
+3. 通过 `dtscnt64.dll` 的官方 COM 接口（`IDTSAPOSystem::InitializeSystem` → `EnumerateDTSEndpoints` → `IDTSOperatingMode::DTSAPOControlEnumerator` → `IDTSAPOControlEnumerator2::GetControlFromName` → `IDTSAPOControl::Value`）下发控件值；这是 NGENUITY 的实时通道，会同时通知 `audiodg` 中已加载的 `dtsapo64.dll` 并同步落盘注册表。
 4. 启动时只反向读取真源同步界面，不覆盖用户已有设置；权限不足时点击「授权音频控制（仅一次）」通过 `ShellExecuteW("runas")` + `SW_HIDE` 静默提权补写 ACL，不弹命令行窗口。
 
 > 请勿再安装 Equalizer APO / Peace EQ 等第三方系统 APO，避免与 DTS APO4 冲突。

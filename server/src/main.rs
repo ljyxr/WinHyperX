@@ -4,7 +4,8 @@
 
 mod desktop;                                                        // 原生窗口（WebView2 按需创建）
 mod embedded;                                                       // 编译期内嵌静态资源服务
-mod eq;                                                             // Equalizer APO 集成
+mod dts_com;                                                        // DTS APO4 官方 COM 实时控制通道
+mod eq;                                                             // DTS APO4 注册表真源读取与状态
 mod tray;                                                           // 托盘图标、菜单与 Toast
 
 use axum::{                                                         // Axum HTTP 框架

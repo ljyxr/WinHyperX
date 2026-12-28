@@ -2,6 +2,7 @@
 // DTS APO4 直连：与 HyperX NGENUITY 共用同一套注册表参数真源。              // 不再写 Equalizer APO（官方列为冲突软件）
 // 真机链路：DtsHPXV2Apo4Service + HKLM\SOFTWARE\DTS\APO\{endpoint_guid}。    // EQ 与 DTS Headphone:X 参数均在此处实时生效
 
+use crate::dts_com;                                                 // DTS APO4 官方 COM 实时控制通道
 use hyperx_core::config::{EQ_BANDS, EQ_FREQS};                     // 10 段频段数与展示频率表
 use windows::core::PCWSTR;                                          // Win32 宽字符指针
 use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree, WIN32_ERROR}; // 句柄与错误码
@@ -243,19 +244,7 @@ pub fn read_state() -> DtsState {                                   // 读取函
     st                                                              // 返回状态
 }                                                                   // read_state 结束
 
-/// 通知 DTS APO 重新加载参数（模拟 NGENUITY 的 Turn APO Off/On）。              // 短暂 0→1 切换，立即生效
-fn refresh_apo(k: HKEY, was_enabled: bool) -> Result<(), String> {  // 刷新函数
-    if !was_enabled { return Ok(()); }                              // 原本关闭则无需重载
-    let Some(g) = read_binary(k, "DtsApoGlobal") else { return Ok(()); }; // 读取失败忽略
-    let mut entries = parse_block(&g);                              // 解析
-    set_value(&mut entries, "APO4-Process Enable", "0");            // 先关闭
-    write_binary(k, "DtsApoGlobal", &build_block(&entries))?;       // 写关闭态
-    std::thread::sleep(std::time::Duration::from_millis(60));       // 短暂等待 APO 卸载
-    set_value(&mut entries, "APO4-Process Enable", "1");            // 再打开
-    write_binary(k, "DtsApoGlobal", &build_block(&entries))         // 写启用态，触发重载
-}                                                                   // refresh_apo 结束
-
-/// 将补丁写入 DTS APO 参数块并即时生效。                                     // 成功后返回最新状态
+/// 将补丁写入 DTS APO 参数块并通过官方 COM 控件通道即时生效。                     // 成功后返回最新状态
 pub fn apply(patch: &DtsPatch) -> Result<DtsState, String> {        // 写入函数
     let (path, _) = locate_apo_key().ok_or_else(|| "未检测到 HyperX Cloud Alpha Wireless 的 DTS APO 驱动，请先在 NGENUITY 中安装 DTS 音频驱动".to_string())?; // 定位
     let k = open_key(&path, KEY_READ.0 | KEY_SET_VALUE.0).ok_or_else(|| "DTS APO 键无写权限，请点击「授权音频控制」完成一次管理员授权".to_string())?; // 打开可写键
@@ -266,29 +255,40 @@ pub fn apply(patch: &DtsPatch) -> Result<DtsState, String> {        // 写入函
         let raw = read_binary(k, &mode_value).ok_or_else(|| format!("缺少 {mode_value} 参数块"))?; // 读参数块
         let mut entries = parse_block(&raw);                        // 解析
         let mut changed = false;                                    // 变更标记
+        let mut public_controls: Vec<(String, i32)> = Vec::new();   // 通过 COM 实时下发的控件
         if let Some(on) = patch.eq_enabled {                        // EQ 开关
-            changed |= set_value(&mut entries, "SFX:Eagle-GEQ Enable", if on { "1" } else { "0" }); // 更新
+            let v = if on { "1" } else { "0" };                     // 字符串值
+            changed |= set_value(&mut entries, "SFX:Eagle-GEQ Enable", v); // 更新注册表块
+            public_controls.push(("SFX:Eagle-GEQ Enable".into(), on as i32)); // COM 实时下发
         }                                                           // 判断结束
         if let Some(gains) = &patch.gains_db {                      // 10 段增益
             if gains.len() != EQ_BANDS { return Err(format!("均衡器需要 {EQ_BANDS} 段增益")); } // 段数校验
             for (i, g) in gains.iter().enumerate() {                // 逐段写入
                 let name = format!("SFX:Eagle-GEQ Band{i} Gain");   // 参数名
-                changed |= set_value(&mut entries, &name, &gain_str(*g)); // 更新
+                let v = gain_str(*g);                               // 整数 dB 字符串
+                changed |= set_value(&mut entries, &name, &v);      // 更新注册表块
+                public_controls.push((name, v.parse::<i32>().unwrap_or(0))); // COM 实时下发
             }                                                       // 循环结束
         }                                                           // 判断结束
         if let Some(on) = patch.dts_enabled {                       // DTS Headphone:X 开关
-            changed |= set_value(&mut entries, "SFX:Eagle-TBHDX Enable", if on { "1" } else { "0" }); // 更新
+            changed |= set_value(&mut entries, "SFX:Eagle-TBHDX Enable", if on { "1" } else { "0" }); // 更新注册表块
         }                                                           // 判断结束
         if changed {                                                // 有实际变化才写
             write_binary(k, &mode_value, &build_block(&entries))?;  // 写回参数块
-            // 确保 APO 总处理已开启：否则 EQ/DTS 参数写入注册表也不会进入音频链
+            // 确保 APO 总处理已开启：绝不做 0→1 切换（会让 DTS 服务把指针值写回该字段并导致音频链旁路）
             if let Some(g) = read_binary(k, "DtsApoGlobal") {       // 读取全局块
                 let mut global = parse_block(&g);                   // 解析
-                if set_value(&mut global, "APO4-Process Enable", "1") { // 总开关原本关闭
-                    write_binary(k, "DtsApoGlobal", &build_block(&global))?; // 开启总处理
+                if set_value(&mut global, "APO4-Process Enable", "1") { // 总开关原本异常
+                    write_binary(k, "DtsApoGlobal", &build_block(&global))?; // 修正为 "1"
                 }                                                   // 判断结束
             }                                                       // 读取结束
-            refresh_apo(k, true)?;                                  // 0→1 触发 APO 立即重载
+            // 通过 NGENUITY 同源 COM 接口通知 audiodg 内已加载的 APO 立即重载参数
+            // 即使本次仅改了非公开控件（如 TBHDX Enable），也下发一次当前 GEQ 开关触发通知
+            if public_controls.is_empty() {                         // 无公开控件变更
+                let geq_on = get_value(&entries, "SFX:Eagle-GEQ Enable") == Some("1"); // 当前 EQ 开关
+                public_controls.push(("SFX:Eagle-GEQ Enable".into(), geq_on as i32)); // 仅用于通知
+            }                                                       // 判断结束
+            dts_com::apply_controls(&mode, &public_controls)?;      // 实时生效并同步持久化
         }                                                           // 判断结束
         Ok(())                                                      // 成功
     })();                                                           // 执行结束
