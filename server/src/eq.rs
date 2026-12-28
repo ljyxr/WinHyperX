@@ -27,6 +27,11 @@ const HEADSET_NAME: &str = "HyperX Cloud Alpha Wireless";           // 耳机型
 const MMDEVICES_RENDER: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render"; // 输出设备根
 /// DTS APO4 全局参数根键。                                              // 每个端点 GUID 对应一个子键
 const DTS_APO_ROOT: &str = r"SOFTWARE\DTS\APO";                      // DTS 参数根
+/// 支持 GEQ 的全部 DTS 运行模式（不含 APO4-Off 旁路模式）。                // Windows 按音频流类别选择模式，必须全部同步
+const EQ_MODES: &[&str] = &[                                         // 模式表
+    "APO4-Music", "APO4-Movie", "APO4-Voice",                        // 媒体/电影/语音
+    "APO4-Game1", "APO4-Game2", "APO4-Game3", "APO4-Custom Audio",  // 游戏与自定义
+];                                                                   // 模式表结束
 
 /// DTS 参数块中的单条「名称=值」记录。                                     // 真机所有条目均为 kind=6（ASCII 字符串）
 #[derive(Clone, Debug, PartialEq)]
@@ -249,47 +254,52 @@ pub fn apply(patch: &DtsPatch) -> Result<DtsState, String> {        // 写入函
     let (path, _) = locate_apo_key().ok_or_else(|| "未检测到 HyperX Cloud Alpha Wireless 的 DTS APO 驱动，请先在 NGENUITY 中安装 DTS 音频驱动".to_string())?; // 定位
     let k = open_key(&path, KEY_READ.0 | KEY_SET_VALUE.0).ok_or_else(|| "DTS APO 键无写权限，请点击「授权音频控制」完成一次管理员授权".to_string())?; // 打开可写键
     let result = (|| -> Result<(), String> {                        // 作用域用于确保关闭键
-        let curr_raw = read_binary(k, "DtsApoCurrOpMode").ok_or("读取 DTS 当前模式失败")?; // 模式块
-        let mode = get_value(&parse_block(&curr_raw), "APO4-Operating Mode").ok_or("DTS 运行模式为空")?.to_string(); // 模式名
-        let mode_value = format!("ApoOpMode:{mode}/APO4-Headphone"); // 参数块名
-        let raw = read_binary(k, &mode_value).ok_or_else(|| format!("缺少 {mode_value} 参数块"))?; // 读参数块
-        let mut entries = parse_block(&raw);                        // 解析
-        let mut changed = false;                                    // 变更标记
-        let mut public_controls: Vec<(String, i32)> = Vec::new();   // 通过 COM 实时下发的控件
+        if let Some(gains) = &patch.gains_db {                      // 提前校验 10 段增益
+            if gains.len() != EQ_BANDS { return Err(format!("均衡器需要 {EQ_BANDS} 段增益")); } // 段数校验
+        }                                                           // 判断结束
+        // Windows 会按音频流类别（音乐/电影/语音/游戏）选择不同 ApoOpMode；         // 只写 Game1 会导致播放音乐/电影时 EQ 完全无效
+        // 通过官方 COM 把 EQ 开关与 10 段增益下发到全部 7 个模式，                  // COM 会同时创建/更新对应注册表块并通知已加载的 APO
+        let mut public_controls: Vec<(String, i32)> = Vec::new();   // 通过 COM 实时下发的公开控件
         if let Some(on) = patch.eq_enabled {                        // EQ 开关
-            let v = if on { "1" } else { "0" };                     // 字符串值
-            changed |= set_value(&mut entries, "SFX:Eagle-GEQ Enable", v); // 更新注册表块
             public_controls.push(("SFX:Eagle-GEQ Enable".into(), on as i32)); // COM 实时下发
         }                                                           // 判断结束
         if let Some(gains) = &patch.gains_db {                      // 10 段增益
-            if gains.len() != EQ_BANDS { return Err(format!("均衡器需要 {EQ_BANDS} 段增益")); } // 段数校验
-            for (i, g) in gains.iter().enumerate() {                // 逐段写入
+            for (i, g) in gains.iter().enumerate() {                // 逐段下发
                 let name = format!("SFX:Eagle-GEQ Band{i} Gain");   // 参数名
                 let v = gain_str(*g);                               // 整数 dB 字符串
-                changed |= set_value(&mut entries, &name, &v);      // 更新注册表块
                 public_controls.push((name, v.parse::<i32>().unwrap_or(0))); // COM 实时下发
             }                                                       // 循环结束
         }                                                           // 判断结束
-        if let Some(on) = patch.dts_enabled {                       // DTS Headphone:X 开关
-            changed |= set_value(&mut entries, "SFX:Eagle-TBHDX Enable", if on { "1" } else { "0" }); // 更新注册表块
+        let needs_notify = patch.dts_enabled.is_some();             // 是否仅改了非公开 TBHDX 控件
+        if public_controls.is_empty() && !needs_notify { return Ok(()); } // 无变更直接返回
+        if public_controls.is_empty() {                             // 仅 TBHDX 变更时下发当前 EQ 开关触发 APO 重载
+            let curr_raw = read_binary(k, "DtsApoCurrOpMode").unwrap_or_default(); // 当前模式块
+            let curr_entries_parsed = parse_block(&curr_raw);       // 解析当前模式块（延长借用生命周期）
+            let curr_mode = get_value(&curr_entries_parsed, "APO4-Operating Mode").unwrap_or("APO4-Game1"); // 模式名
+            let curr_entries = read_binary(k, &format!("ApoOpMode:{curr_mode}/APO4-Headphone")).unwrap_or_default(); // 当前参数块
+            let geq_on = get_value(&parse_block(&curr_entries), "SFX:Eagle-GEQ Enable") == Some("1"); // 当前 EQ 开关
+            public_controls.push(("SFX:Eagle-GEQ Enable".into(), geq_on as i32)); // 通知用控件
         }                                                           // 判断结束
-        if changed {                                                // 有实际变化才写
-            write_binary(k, &mode_value, &build_block(&entries))?;  // 写回参数块
-            // 确保 APO 总处理已开启：绝不做 0→1 切换（会让 DTS 服务把指针值写回该字段并导致音频链旁路）
-            if let Some(g) = read_binary(k, "DtsApoGlobal") {       // 读取全局块
-                let mut global = parse_block(&g);                   // 解析
-                if set_value(&mut global, "APO4-Process Enable", "1") { // 总开关原本异常
-                    write_binary(k, "DtsApoGlobal", &build_block(&global))?; // 修正为 "1"
-                }                                                   // 判断结束
-            }                                                       // 读取结束
-            // 通过 NGENUITY 同源 COM 接口通知 audiodg 内已加载的 APO 立即重载参数
-            // 即使本次仅改了非公开控件（如 TBHDX Enable），也下发一次当前 GEQ 开关触发通知
-            if public_controls.is_empty() {                         // 无公开控件变更
-                let geq_on = get_value(&entries, "SFX:Eagle-GEQ Enable") == Some("1"); // 当前 EQ 开关
-                public_controls.push(("SFX:Eagle-GEQ Enable".into(), geq_on as i32)); // 仅用于通知
+        // 确保 APO 总处理已开启：绝不做 0→1 切换（会让 DTS 服务把指针值写回该字段并导致音频链旁路）
+        if let Some(g) = read_binary(k, "DtsApoGlobal") {           // 读取全局块
+            let mut global = parse_block(&g);                       // 解析
+            if set_value(&mut global, "APO4-Process Enable", "1") { // 总开关原本异常
+                write_binary(k, "DtsApoGlobal", &build_block(&global))?; // 修正为 "1"
             }                                                       // 判断结束
-            dts_com::apply_controls(&mode, &public_controls)?;      // 实时生效并同步持久化
-        }                                                           // 判断结束
+        }                                                           // 读取结束
+        // 逐模式写入官方 COM 控件：即使该模式此前没有注册表块，COM 也会按 XML 模板创建并落盘
+        for mode in EQ_MODES {                                      // 遍历全部支持 GEQ 的模式
+            dts_com::apply_controls(mode, &public_controls)?;       // 实时生效并同步持久化
+            if let Some(on) = patch.dts_enabled {                   // DTS Headphone:X 为私有控件，需补写注册表
+                let mode_value = format!("ApoOpMode:{mode}/APO4-Headphone"); // 参数块名
+                if let Some(raw) = read_binary(k, &mode_value) {    // COM 已确保块存在
+                    let mut entries = parse_block(&raw);            // 解析
+                    if set_value(&mut entries, "SFX:Eagle-TBHDX Enable", if on { "1" } else { "0" }) { // 开关变化
+                        write_binary(k, &mode_value, &build_block(&entries))?; // 写回参数块
+                    }                                               // 判断结束
+                }                                                   // 判断结束
+            }                                                       // 判断结束
+        }                                                           // 循环结束
         Ok(())                                                      // 成功
     })();                                                           // 执行结束
     unsafe { let _ = RegCloseKey(k); }                                      // 关闭键
