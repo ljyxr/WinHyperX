@@ -517,7 +517,7 @@ fn App() -> impl IntoView {                                         // 组件函
                             on:input=move |ev| set_low_batt.set(event_target_value(&ev).parse().unwrap_or(20)) // 拖动实时显示
                             on:change=move |_| {                    // 松开即保存，无需点应用
                                 let s = settings.get().unwrap_or(SettingsDto { // 兜底设置
-                                    start_in_background: false, low_battery_alert_percent: 20, // 默认值
+                                    low_battery_alert_percent: 20,  // 默认值
                                 });                                 // 兜底结束
                                 let dto = SettingsDto { low_battery_alert_percent: low_batt.get(), ..s }; // 更新阈值
                                 let f = save_settings;              // 保存函数
@@ -527,24 +527,6 @@ fn App() -> impl IntoView {                                         // 组件函
                         <div class="batt-alert-scale"><span>"0%（关闭）"</span><span>"50%"</span><span>"100%"</span></div> // 刻度
                         <div class="sub" style="margin-top:8px;">"0% 表示关闭提醒；每次低电量过程只弹一次，充电或回升后自动重新武装。"</div> // 说明
                     </Card>                                         // 低电量卡片结束
-                    <Card title="运行行为" hint="Startup">           // 运行行为卡片
-                        {move || {                                  // 后台运行开关
-                            let on = settings.get().map(|s| s.start_in_background).unwrap_or(false); // 状态
-                            let f = save_settings;                  // 保存函数
-                            view! {                                 // 视图
-                                <div class="row" style="align-items:center; justify-content:space-between;"> // 行
-                                    <div>                           // 文案
-                                        <div style="font-size:13px; font-weight:600;">"后台运行"</div> // 标题
-                                        <div class="sub">"启动后仅在任务栏显示图标，双击打开主界面"</div> // 说明
-                                    </div>                          // 文案结束
-                                    <button class="switch" class:on=move || on on:click=move |_| { // 开关
-                                        let s = settings.get().unwrap_or(SettingsDto { start_in_background: false, low_battery_alert_percent: 20 }); // 兜底
-                                        f(SettingsDto { start_in_background: !on, ..s }, "后台运行设置已更新"); // 保存
-                                    }></button>                     // 开关结束
-                                </div>                              // 行结束
-                            }                                       // 视图结束
-                        }}                                          // 后台运行结束
-                    </Card>                                         // 启动卡片结束
                     <Card title="关于与诊断" hint="System">           // 诊断卡片
                         <div class="sub">"协议：HyperX 0xFF43/0x0202 · Report ID 0x21 · 31B Interrupt"</div> // 协议摘要
                         <div class="sub" style="margin-top:6px;">"接收器：USB 03F0:098D（Cloud Alpha Wireless，不含 Alpha 2）"</div> // 硬件摘要

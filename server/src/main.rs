@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later                      // 开源许可证声明
 // WinHyperX 服务端入口：Axum 本地 REST + 原生 WebView2 窗口 + 托盘 + Win11 Toast 低电量提醒。 // 全功能单 EXE，不依赖外部运行时
+#![windows_subsystem = "windows"]                                 // GUI 子系统：不弹出 cmd 控制台窗口
 
 mod desktop;                                                        // 原生窗口（WebView2 按需创建）
 mod embedded;                                                       // 编译期内嵌静态资源服务
@@ -270,7 +271,7 @@ fn main() {                                                         // 入口
         tray::spawn(url.clone(), Arc::clone(&state), Arc::clone(&shutdown)).expect("spawn tray"); // 托盘线程
     }                                                               // 判断结束
 
-    let background = args.tray_only || state.config.lock().unwrap().start_in_background; // 是否仅托盘启动
+    let background = args.tray_only;                                // 是否仅托盘启动（由 WinHub 托管传入 --tray-only）
     if let Err(e) = desktop::run(&url, "WinHyperX", !background, shutdown.clone()) { // 原生 UI 线程
         log::error!("Desktop window failed: {e}");                  // 记录错误
     }                                                               // 窗口运行结束
@@ -311,18 +312,16 @@ async fn api_status(State(state): State<Arc<AppState>>) -> Json<StatusDto> { // 
 async fn api_get_settings(State(state): State<Arc<AppState>>) -> Json<SettingsDto> { // 处理器
     let cfg = state.config.lock().unwrap();                         // 读取配置
     Json(SettingsDto {                                              // 构造 DTO
-        start_in_background: cfg.start_in_background,               // 后台托盘
         low_battery_alert_percent: cfg.low_battery_alert_percent,   // 低电量阈值
     })                                                              // 返回
 }                                                                   // api_get_settings 结束
 
-/// PUT /api/settings                                                 // 更新后台启动与低电量阈值（开机启动由 WinHub 统一管理）
+/// PUT /api/settings                                                 // 更新低电量阈值（开机启动由 WinHub 统一管理）
 async fn api_put_settings(                                          // 处理器
     State(state): State<Arc<AppState>>,                             // 共享状态
     Json(dto): Json<SettingsDto>,                                   // 请求体
 ) -> Json<ApiResult<Empty>> {                                       // 统一响应
     let mut cfg = state.config.lock().unwrap();                     // 配置写锁
-    cfg.start_in_background = dto.start_in_background;              // 后台启动
     cfg.low_battery_alert_percent = dto.low_battery_alert_percent.min(100); // 阈值限幅，0 关闭
     drop(cfg);                                                      // 释放配置锁
     state.persist();                                                // 落盘

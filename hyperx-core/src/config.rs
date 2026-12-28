@@ -19,8 +19,6 @@ pub struct Config {                                                 // 配置结
     pub version: u32,                                               // 结构版本号
     #[serde(default)]                                               // 是否强制独立模式（不依赖 NGENUITY DTS 驱动）
     pub audio_standalone: bool,                                     // true=HID+本地 EQ 配置；false=检测到 DTS APO4 时自动启用
-    #[serde(default)]                                               // 启动后是否仅在托盘运行
-    pub start_in_background: bool,                                  // 仅托盘显示图标
     #[serde(default = "default_low_battery")]                       // 缺省低电量阈值 20%
     pub low_battery_alert_percent: u8,                              // 0=关闭提醒，1..=100=百分比
     #[serde(default)]                                               // 用户是否显式修改过耳机端设置（未改过则不覆盖硬件）
@@ -92,7 +90,6 @@ impl Default for Config {                                           // 默认配
         Self {                                                      // 填充
             version: 1,                                             // 版本 1
             audio_standalone: false,                                // 默认自动检测 DTS APO4，缺失时自动降级独立模式
-            start_in_background: false,                             // 默认显示窗口
             low_battery_alert_percent: default_low_battery(),       // 20% 提醒
             headset_initialized: false,                             // 首次运行不覆盖硬件
             headset: HeadsetSettings::default(),                    // 默认耳机设置

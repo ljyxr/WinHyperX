@@ -11,7 +11,7 @@
 | 概述 | 官网提取的透明耳机主图、型号、电量百分比、雷云同款电量 SVG 与充电动画、按 300h@50% 粗估续航、连接/充电/自动关机/语音提示四宫格 |
 | 电源与音频 | 自动关机定时器 `关闭 / 10 / 20 / 30 分钟`、侧音开关（含等级 2）、语音提示开关 |
 | 均衡器 | 音频后端模式切换（**独立模式 / NGENUITY DTS APO4**）、DTS Headphone:X 空间音效开关、10 段均衡器开关、5 个预设（平直 / 低音增强 / 人声清晰 / 竞技定位 / Harman 校正）、SVG 实时频响曲线、10 段 ±12 dB 整数滑块、DTS APO4 驱动状态与一次性权限检查；DTS 模式下与 NGENUITY 双向同步 |
-| 设置 | 低电量提醒百分比拖动条（0% 关闭，松开即保存）、后台仅托盘运行、协议与配置路径说明（开机启动统一在 WinHub 设置） |
+| 设置 | 低电量提醒百分比拖动条（0% 关闭，松开即保存）、协议与配置路径说明（开机启动与后台托管统一由 WinHub 管理） |
 
 - **首次运行保护**：首次启动只反向读取硬件当前定时器与语音提示，**绝不覆盖**用户已有耳机设置；仅当用户通过本应用显式写入过耳机设置（`headset_initialized = true`）后，启动与重连才自动恢复已保存设置。重连恢复延迟 2 秒等待固件初始化完成。
 - **低开销**：无游戏感知自动化、无后台轮询进程、无常驻 WebView2（关闭窗口即释放 Chromium，仅托盘运行 0 个 WebView2 进程）；监听线程每 5 秒刷新一次缓存，UI 每 3 秒只做一次本地 REST GET。
@@ -50,7 +50,7 @@ Axum server ──► HyperXController ──► RealTransport ──► hid.dll
 
 - `hyperx-core/` — 协议常量、SetupAPI + hid.dll 传输、超时保护、模拟传输、控制器与配置持久化；`cargo run -p hyperx-core -- enumerate|diag|verify|sidetone|poll` 可做真机诊断。
 - `api-types/` — 前后端共享 serde DTO。
-- `server/` — Axum REST、编译期内嵌 `ui/dist`、原生窗口、托盘/Toast、DTS APO4 直连（EQ 与 DTS Headphone:X）、HKCU 开机启动；`build.rs` 写入 HyperX ICO 并显式链接 `resource.o`。
+- `server/` — Axum REST、编译期内嵌 `ui/dist`、原生窗口、托盘/Toast、DTS APO4 直连（EQ 与 DTS Headphone:X）；`build.rs` 写入 HyperX ICO 并显式链接 `resource.o`。
 - `ui/` — Leptos 400px 深色红色主题前端与官方透明耳机图、电量 SVG；`ui/dist` 为 trunk 构建产物。
 - `docs/official/` — 从 HyperX 官网提取的产品主图与官方 SVG 标志。
 - `dist-single/WinHyperX.exe` — 最终单文件应用（UPX `-9 --compress-resources=0`，约 1.2 MB，保留 ICO）。
@@ -90,7 +90,7 @@ WinHyperX.exe --standalone         # 强制独立模式（等价 --no-dts，不�
 
 未安装 NGENUITY / DTS APO4 时自动进入独立模式；也可在「均衡器」页切换「独立模式」开关或启动时加 `--standalone` 强制启用。独立模式下：
 
-- 所有标准 HID 功能完全可用：连接/电量/充电、自动关机定时器、侧音、语音提示、低电量 Toast、托盘与后台运行，无需任何 NGENUITY 驱动、无需管理员权限；
+- 所有标准 HID 功能完全可用：连接/电量/充电、自动关机定时器、侧音、语音提示、低电量 Toast 与托盘，无需任何 NGENUITY 驱动、无需管理员权限；
 - 10 段 EQ 与预设仍可调节并保存到 `%APPDATA%\HyperXAlpha\config.json`（不加载系统级 APO，DTS Headphone:X 开关自动禁用）；
 - 检测到 DTS APO4 后可一键切回「NGENUITY DTS 模式」，系统级 EQ 与空间音效与 NGENUITY 双向同步；
 - 启动时仅幂等删除旧版 `HKCU\...\Run\WinHyperX` 自启项，开机启动统一由 WinHub 管理。
@@ -117,7 +117,7 @@ NGENUITY 的 10 段 EQ 与 DTS Headphone:X 空间音效均由 `DtsHPXV2Apo4Servi
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | GET | `/api/status` | 耳机缓存快照（电量/连接/充电/定时器/侧音/语音提示/型号） |
-| GET/PUT | `/api/settings` | 开机启动、后台启动、低电量阈值 |
+| GET/PUT | `/api/settings` | 低电量阈值（开机启动与后台托管统一由 WinHub 管理） |
 | POST | `/api/headset` | 写入 `{sleep_timer?, sidetone?, voice_prompts?}` 并回读校验 |
 | GET/PUT | `/api/eq` | 读取/写入 DTS APO4 的 10 段 EQ 与 DTS Headphone:X 开关 |
 | POST | `/api/eq/configure` | 检查并补充 DTS APO 键写权限（权限不足时请求 UAC 一次；独立模式拒绝） |

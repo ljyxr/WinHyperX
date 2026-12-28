@@ -21,8 +21,6 @@ pub struct StatusDto {                                              // 状态结
 /// 综合设置 DTO。                                                      // GET/PUT /api/settings
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SettingsDto {                                            // 设置结构
-                                   // 开机启动
-    pub start_in_background: bool,                                  // 后台仅托盘
     pub low_battery_alert_percent: u8,                              // 低电量提醒百分比（0 关闭）
 }                                                                   // 结构体结束
 
