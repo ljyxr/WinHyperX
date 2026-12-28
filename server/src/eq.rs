@@ -3,6 +3,10 @@
 // 真机链路：DtsHPXV2Apo4Service + HKLM\SOFTWARE\DTS\APO\{endpoint_guid}。    // EQ 与 DTS Headphone:X 参数均在此处实时生效
 
 use crate::dts_com;                                                 // DTS APO4 官方 COM 实时控制通道
+use std::sync::atomic::{AtomicBool, Ordering};                      // 后台补发线程去重
+use std::sync::Mutex;                                               // 待补发期望值保护
+use std::thread;                                                    // 后台补发线程
+use std::time::Duration;                                            // 补发退避间隔
 use hyperx_core::config::{EQ_BANDS, EQ_FREQS};                     // 10 段频段数与展示频率表
 use windows::core::PCWSTR;                                          // Win32 宽字符指针
 use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree, WIN32_ERROR}; // 句柄与错误码
@@ -27,11 +31,13 @@ const HEADSET_NAME: &str = "HyperX Cloud Alpha Wireless";           // 耳机型
 const MMDEVICES_RENDER: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render"; // 输出设备根
 /// DTS APO4 全局参数根键。                                              // 每个端点 GUID 对应一个子键
 const DTS_APO_ROOT: &str = r"SOFTWARE\DTS\APO";                      // DTS 参数根
-/// 支持 GEQ 的全部 DTS 运行模式（不含 APO4-Off 旁路模式）。                // Windows 按音频流类别选择模式，必须全部同步
-const EQ_MODES: &[&str] = &[                                         // 模式表
-    "APO4-Music", "APO4-Movie", "APO4-Voice",                        // 媒体/电影/语音
-    "APO4-Game1", "APO4-Game2", "APO4-Game3", "APO4-Custom Audio",  // 游戏与自定义
-];                                                                   // 模式表结束
+/// 待补发到 COM 的最新期望控件（注册表已落盘，COM 瞬态不可用时由后台重试）。   // 始终代表用户最后一次操作
+struct DesiredAudio {                                               // 期望状态
+    controls: Vec<(String, i32)>,                                   // 公开控件名与整数值
+    synced: bool,                                                   // 是否已全部模式下发成功
+}                                                                   // 结构结束
+static DESIRED: Mutex<Option<DesiredAudio>> = Mutex::new(None);     // 全局期望值
+static RETRY_ACTIVE: AtomicBool = AtomicBool::new(false);           // 后台补发线程运行标记
 
 /// DTS 参数块中的单条「名称=值」记录。                                     // 真机所有条目均为 kind=6（ASCII 字符串）
 #[derive(Clone, Debug, PartialEq)]
@@ -249,16 +255,47 @@ pub fn read_state() -> DtsState {                                   // 读取函
     st                                                              // 返回状态
 }                                                                   // read_state 结束
 
-/// 将补丁写入 DTS APO 参数块并通过官方 COM 控件通道即时生效。                     // 成功后返回最新状态
+/// 标记最新期望值已同步，或启动一次后台补发（COM 控件集瞬态不可用时自动重试）。    // 失败不阻断前台操作
+fn schedule_com_sync(controls: Vec<(String, i32)>, synced: bool) {  // 调度函数
+    {                                                               // 作用域释放锁后再启线程
+        let mut desired = DESIRED.lock().unwrap_or_else(|e| e.into_inner()); // 取期望值锁
+        *desired = Some(DesiredAudio { controls, synced });          // 覆盖为用户最新一次操作
+    }                                                               // 释放锁
+    if synced { return; }                                           // 已全部下发则无需补发
+    if RETRY_ACTIVE.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return;                                                     // 已有补发线程在跑，它会读取最新期望值
+    }                                                               // 去重结束
+    thread::spawn(|| {                                              // 后台补发线程（不阻塞 HTTP）
+        for delay_ms in [400, 1000, 2000, 4000, 8000] {             // 退避重试，覆盖 APO 重建窗口
+            thread::sleep(Duration::from_millis(delay_ms));         // 等待窗口恢复
+            let snapshot = {                                        // 取出当前期望值
+                let desired = DESIRED.lock().unwrap_or_else(|e| e.into_inner()); // 加锁
+                desired.as_ref().map(|d| (d.controls.clone(), d.synced)) // 克隆快照
+            };                                                      // 释放锁
+            let Some((controls, false)) = snapshot else { break; }; // 已同步或无期望值则退出
+            match dts_com::apply_all(&controls) {                   // 单次会话下发全部模式
+                Ok(report) if report.complete() => {                // 全部成功
+                    let mut desired = DESIRED.lock().unwrap_or_else(|e| e.into_inner()); // 加锁
+                    if let Some(d) = desired.as_mut() { d.synced = true; } // 标记完成
+                    log::info!("DTS APO COM sync complete across {} modes", report.ok_modes); // 日志
+                    break;                                          // 退出重试
+                }                                                   // 成功分支结束
+                Ok(report) => log::warn!("DTS COM pending modes {:?}: {}", report.failed_modes, report.errors.join("; ")), // 部分模式仍不可用
+                Err(e) => log::warn!("DTS COM retry failed: {e}"),  // 会话不可用
+            }                                                       // match 结束
+        }                                                           // 重试循环结束
+        RETRY_ACTIVE.store(false, Ordering::Release);               // 释放补发标记
+    });                                                             // 线程结束
+}                                                                   // schedule_com_sync 结束
+
+/// 将补丁写入全部 DTS 运行模式注册表，再经官方 COM 即时通知音频链。               // 注册表为权威真源，COM 瞬态失败自动补发
 pub fn apply(patch: &DtsPatch) -> Result<DtsState, String> {        // 写入函数
     let (path, _) = locate_apo_key().ok_or_else(|| "未检测到 HyperX Cloud Alpha Wireless 的 DTS APO 驱动，请先在 NGENUITY 中安装 DTS 音频驱动".to_string())?; // 定位
     let k = open_key(&path, KEY_READ.0 | KEY_SET_VALUE.0).ok_or_else(|| "DTS APO 键无写权限，请点击「授权音频控制」完成一次管理员授权".to_string())?; // 打开可写键
-    let result = (|| -> Result<(), String> {                        // 作用域用于确保关闭键
+    let result = (|| -> Result<Vec<(String, i32)>, String> {        // 作用域用于确保关闭键；返回待下发控件
         if let Some(gains) = &patch.gains_db {                      // 提前校验 10 段增益
             if gains.len() != EQ_BANDS { return Err(format!("均衡器需要 {EQ_BANDS} 段增益")); } // 段数校验
         }                                                           // 判断结束
-        // Windows 会按音频流类别（音乐/电影/语音/游戏）选择不同 ApoOpMode；         // 只写 Game1 会导致播放音乐/电影时 EQ 完全无效
-        // 通过官方 COM 把 EQ 开关与 10 段增益下发到全部 7 个模式，                  // COM 会同时创建/更新对应注册表块并通知已加载的 APO
         let mut public_controls: Vec<(String, i32)> = Vec::new();   // 通过 COM 实时下发的公开控件
         if let Some(on) = patch.eq_enabled {                        // EQ 开关
             public_controls.push(("SFX:Eagle-GEQ Enable".into(), on as i32)); // COM 实时下发
@@ -271,7 +308,7 @@ pub fn apply(patch: &DtsPatch) -> Result<DtsState, String> {        // 写入函
             }                                                       // 循环结束
         }                                                           // 判断结束
         let needs_notify = patch.dts_enabled.is_some();             // 是否仅改了非公开 TBHDX 控件
-        if public_controls.is_empty() && !needs_notify { return Ok(()); } // 无变更直接返回
+        if public_controls.is_empty() && !needs_notify { return Ok(Vec::new()); } // 无变更直接返回
         if public_controls.is_empty() {                             // 仅 TBHDX 变更时下发当前 EQ 开关触发 APO 重载
             let curr_raw = read_binary(k, "DtsApoCurrOpMode").unwrap_or_default(); // 当前模式块
             let curr_entries_parsed = parse_block(&curr_raw);       // 解析当前模式块（延长借用生命周期）
@@ -287,24 +324,46 @@ pub fn apply(patch: &DtsPatch) -> Result<DtsState, String> {        // 写入函
                 write_binary(k, "DtsApoGlobal", &build_block(&global))?; // 修正为 "1"
             }                                                       // 判断结束
         }                                                           // 读取结束
-        // 逐模式写入官方 COM 控件：即使该模式此前没有注册表块，COM 也会按 XML 模板创建并落盘
-        for mode in EQ_MODES {                                      // 遍历全部支持 GEQ 的模式
-            dts_com::apply_controls(mode, &public_controls)?;       // 实时生效并同步持久化
-            if let Some(on) = patch.dts_enabled {                   // DTS Headphone:X 为私有控件，需补写注册表
-                let mode_value = format!("ApoOpMode:{mode}/APO4-Headphone"); // 参数块名
-                if let Some(raw) = read_binary(k, &mode_value) {    // COM 已确保块存在
-                    let mut entries = parse_block(&raw);            // 解析
-                    if set_value(&mut entries, "SFX:Eagle-TBHDX Enable", if on { "1" } else { "0" }) { // 开关变化
-                        write_binary(k, &mode_value, &build_block(&entries))?; // 写回参数块
-                    }                                               // 判断结束
-                }                                                   // 判断结束
+        // 第一步：注册表先行持久化到全部 7 个模式，彻底解耦于 COM 控件集的瞬态可用性
+        // Windows 会按音频流类别（音乐/电影/语音/游戏）切换 ApoOpMode，必须逐模式同步
+        for mode in dts_com::EQ_MODES {                             // 遍历全部支持 GEQ 的模式
+            let mode_value = format!("ApoOpMode:{mode}/APO4-Headphone"); // 参数块名
+            let Some(raw) = read_binary(k, &mode_value) else { continue }; // 块不存在时等待 COM 补建
+            let mut entries = parse_block(&raw);                    // 解析
+            let mut changed = false;                                // 当前块变更标记
+            if let Some(on) = patch.eq_enabled {                    // EQ 开关
+                changed |= set_value(&mut entries, "SFX:Eagle-GEQ Enable", if on { "1" } else { "0" }); // 写开关
             }                                                       // 判断结束
+            if let Some(gains) = &patch.gains_db {                  // 10 段增益
+                for (i, g) in gains.iter().enumerate() {            // 逐段写入
+                    let name = format!("SFX:Eagle-GEQ Band{i} Gain"); // 参数名
+                    changed |= set_value(&mut entries, &name, &gain_str(*g)); // 写整数 dB
+                }                                                   // 循环结束
+            }                                                       // 判断结束
+            if let Some(on) = patch.dts_enabled {                   // DTS Headphone:X（非公开控件，仅注册表）
+                changed |= set_value(&mut entries, "SFX:Eagle-TBHDX Enable", if on { "1" } else { "0" }); // 写空间音效
+            }                                                       // 判断结束
+            if changed { write_binary(k, &mode_value, &build_block(&entries))?; } // 有变化才写回
         }                                                           // 循环结束
-        Ok(())                                                      // 成功
+        Ok(public_controls)                                         // 返回待 COM 下发控件
     })();                                                           // 执行结束
     unsafe { let _ = RegCloseKey(k); }                                      // 关闭键
-    result?;                                                        // 传播错误
-    Ok(read_state())                                                // 返回最新状态
+    let controls = result?;                                         // 传播注册表写入错误
+    if !controls.is_empty() {                                       // 需要通知音频引擎
+        match dts_com::apply_all(&controls) {                       // 单次 COM 会话下发全部模式
+            Ok(report) => {                                         // 统计结果
+                if !report.complete() {                             // 部分模式瞬态不可用
+                    log::warn!("DTS COM partially applied, pending {:?}: {}", report.failed_modes, report.errors.join("; ")); // 日志
+                }                                                   // 判断结束
+                schedule_com_sync(controls, report.complete());     // 登记期望值并按需补发
+            }                                                       // 成功会话结束
+            Err(e) => {                                             // COM 会话整体不可用
+                log::warn!("DTS COM apply failed, will retry: {e}"); // 日志
+                schedule_com_sync(controls, false);                 // 启动后台补发
+            }                                                       // 失败分支结束
+        }                                                           // match 结束
+    }                                                               // 判断结束
+    Ok(read_state())                                                // 返回最新注册表状态
 }                                                                   // apply 结束
 
 /// 为当前用户授予该 DTS APO 键的读写权限（须以管理员权限调用）。                 // 一次授权后 WinHyperX 普通权限即可免 UAC 实时调 EQ/DTS
