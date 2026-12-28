@@ -105,7 +105,7 @@ NGENUITY 的 10 段 EQ 与 DTS Headphone:X 空间音效均由 `DtsHPXV2Apo4Servi
 2. 读 `DtsApoCurrOpMode` 取得当前运行模式（如 `APO4-Game1`），定位 `ApoOpMode:<mode>/APO4-Headphone` 二进制参数块。
 3. 参数块格式：`[u32 名称字节数][u32 flag=1][u32 值字节数][UTF-16LE 名称][u8 kind=6][ASCII 值]`。
    - `SFX:Eagle-GEQ Enable` = `0/1`：10 段均衡器开关
-   - `SFX:Eagle-GEQ Band0..9 Gain` = `-12..12`：10 段整数 dB 增益
+   - `SFX:Eagle-GEQ Band0..9 Gain` = `-120..120`：**0.1 dB 整数刻度**（对应界面 `-12..+12 dB`，例如 +6 dB 写 `60`、+12 dB 写 `120`；经 WASAPI 环回频谱实测确认，按 1 dB 直接写入时听感只有设定值的 1/10）。启动时自动把旧版 1 dB 刻度值 ×10 迁移一次。
    - `SFX:Eagle-TBHDX Enable` = `0/1`：DTS Headphone:X 空间音效开关
    - `DtsApoGlobal` / `APO4-Process Enable` = `1`：APO 总开关（禁止做 `0→1` 注册表切换，否则 DTS 服务可能把指针值写回该字段并导致音频链旁路）
 3. **注册表先行**：每次调节先把 EQ 开关、10 段增益与 `SFX:Eagle-TBHDX Enable` 同步写入全部 7 个模式的 `ApoOpMode:<mode>/APO4-Headphone` 参数块（Windows 会按音频流类别在 `APO4-Music / Movie / Voice / Game1 / Game2 / Game3 / Custom Audio` 间切换模式，只写当前模式会导致播放音乐或游戏时 EQ 失效）。

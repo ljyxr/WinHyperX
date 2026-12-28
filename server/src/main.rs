@@ -221,6 +221,7 @@ fn main() {                                                         // 入口
         log::info!("Audio backend: standalone (NGENUITY/DTS APO4 not used)"); // 记录模式
         eq::DtsState::default()                                     // 空 DTS 状态
     } else {
+        eq::migrate_legacy_gains();                                 // 启动时把旧 1 dB 刻度一次性迁移为 DTS 真实的 0.1 dB
         let dts = eq::read_state();                                 // 读取当前 DTS APO 参数
         log::info!("DTS APO: available={} authorized={} mode={} eq={} dts={}", // 记录诊断信息
             dts.available, dts.authorized, dts.operating_mode, dts.eq_enabled, dts.dts_enabled); // 参数

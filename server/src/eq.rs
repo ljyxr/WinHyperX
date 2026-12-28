@@ -189,10 +189,17 @@ fn get_value<'a>(entries: &'a [Entry], name: &str) -> Option<&'a str> { // 查�
     entries.iter().find(|e| e.name == name).map(|e| e.value.as_str()) // 返回首次匹配
 }                                                                   // get_value 结束
 
-/// 把浮点增益转换为 DTS GEQ 整数 dB 字符串。                                 // DTS Eagle 只接受整数字符串
+/// 把用户 dB 增益转换为 DTS GEQ 控件的 0.1 dB 整数字符串。                    // 实测：写 120 ≈ +12 dB、写 60 ≈ +6 dB
 fn gain_str(g: f32) -> String {                                     // 格式化
-    format!("{}", g.round().clamp(-12.0, 12.0) as i32)              // 四舍五入并限幅 ±12 dB
+    let tenths = (g.clamp(-12.0, 12.0) * 10.0).round() as i32;        // dB → 0.1 dB，限幅 ±120
+    format!("{tenths}")                                             // 十进制整数字符串
 }                                                                   // gain_str 结束
+
+/// 把 DTS GEQ 控件的 0.1 dB 整数字符串还原为用户 dB。                         // 供 read_state 显示为界面 dB
+fn gain_from_raw(v: &str) -> f32 {                                  // 解析函数
+    let tenths = v.trim().parse::<f32>().unwrap_or(0.0);            // 读取整数刻度
+    (tenths / 10.0).clamp(-12.0, 12.0)                              // 换算回 dB 并限幅
+}                                                                   // gain_from_raw 结束
 
 /// 根据音频端点友好名定位耳机对应的 DTS APO 键路径。                            // 返回 HKLM\SOFTWARE\DTS\APO\{GUID} 与 GUID
 fn locate_apo_key() -> Option<(String, String)> {                   // 定位函数
@@ -247,13 +254,66 @@ pub fn read_state() -> DtsState {                                   // 读取函
         st.dts_enabled = get_value(&entries, "SFX:Eagle-TBHDX Enable") == Some("1"); // DTS 空间音效
         for i in 0..EQ_BANDS {                                      // 逐段读取增益
             let name = format!("SFX:Eagle-GEQ Band{i} Gain");       // 参数名
-            let g = get_value(&entries, &name).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0); // 解析数值
-            st.gains_db[i] = g.clamp(-12.0, 12.0);                  // 写回对应档位（默认数组已预分配 10 段）
+            let raw = get_value(&entries, &name).unwrap_or("0");     // 读取 0.1 dB 整数字符串
+            st.gains_db[i] = gain_from_raw(raw);                    // 换算回 dB 并写回对应档位
         }                                                           // 循环结束
     }                                                               // 判断结束
     unsafe { let _ = RegCloseKey(k); }                                      // 关闭键
     st                                                              // 返回状态
 }                                                                   // read_state 结束
+
+/// 把旧版按 1 dB 写入的 GEQ 增益一次性迁移为 DTS 真实的 0.1 dB 刻度。           // 启动调用一次
+/// 判定依据：旧值绝对值在 1..=12 且非 10 的倍数；新刻度下该范围仅代表 0.1..1.2 dB，界面不会写入
+pub fn migrate_legacy_gains() -> bool {                              // 迁移函数
+    let Some((path, _)) = locate_apo_key() else { return false; };  // 未找到 APO
+    let Some(k) = open_key(&path, KEY_READ.0 | KEY_SET_VALUE.0) else { return false; }; // 无写权限则跳过
+    let result = (|| -> Option<Vec<(String, i32)>> {                // 作用域确保关闭键
+        let mut legacy = false;                                     // 是否为旧刻度
+        let mut all: Vec<(String, Vec<Entry>)> = Vec::new();        // 缓存全部模式块
+        for mode in dts_com::EQ_MODES {                             // 遍历全部模式
+            let vn = format!("ApoOpMode:{mode}/APO4-Headphone");    // 参数块名
+            let Some(raw) = read_binary(k, &vn) else { continue };  // 块不存在跳过
+            let entries = parse_block(&raw);                        // 解析
+            for i in 0..EQ_BANDS {                                  // 逐段检查
+                let name = format!("SFX:Eagle-GEQ Band{i} Gain");   // 控件名
+                if let Some(v) = get_value(&entries, &name).and_then(|s| s.parse::<i32>().ok()) {
+                    if v.abs() >= 1 && v.abs() <= 12 && v % 10 != 0 { legacy = true; } // 命中旧刻度
+                }                                                   // 判断结束
+            }                                                       // 循环结束
+            all.push((vn, entries));                                // 缓存
+        }                                                           // 循环结束
+        if !legacy { return None; }                                 // 新刻度无需迁移
+        let mut controls: Vec<(String, i32)> = Vec::new();          // 待 COM 下发控件
+        for (vn, mut entries) in all {                              // 逐模式迁移
+            for i in 0..EQ_BANDS {                                  // 逐段 ×10
+                let name = format!("SFX:Eagle-GEQ Band{i} Gain");   // 控件名
+                if let Some(e) = entries.iter_mut().find(|e| e.name == name) { // 命中
+                    let v = e.value.parse::<i32>().unwrap_or(0) * 10; // 1 dB → 0.1 dB 刻度
+                    e.value = format!("{v}");                       // 写回条目
+                    controls.push((name, v));                       // 记录下发值
+                }                                                   // 判断结束
+            }                                                       // 循环结束
+            if let Err(err) = write_binary(k, &vn, &build_block(&entries)) { // 持久化
+                log::warn!("DTS GEQ 刻度迁移写入 {vn} 失败: {err}"); // 记录失败
+            }                                                       // 判断结束
+        }                                                           // 循环结束
+        let curr_raw = read_binary(k, "DtsApoCurrOpMode").unwrap_or_default(); // 当前模式
+        let curr_parsed = parse_block(&curr_raw);                   // 解析当前模式块（延长借用生命周期）
+        let curr_mode = get_value(&curr_parsed, "APO4-Operating Mode").unwrap_or("APO4-Game1").to_string(); // 模式名
+        let curr_entries = parse_block(&read_binary(k, &format!("ApoOpMode:{curr_mode}/APO4-Headphone")).unwrap_or_default()); // 当前块
+        let geq_on = get_value(&curr_entries, "SFX:Eagle-GEQ Enable") == Some("1"); // EQ 开关
+        controls.push(("SFX:Eagle-GEQ Enable".into(), geq_on as i32)); // 一并触发 APO 重载
+        Some(controls)                                              // 返回待下发控件
+    })();                                                           // 执行结束
+    unsafe { let _ = RegCloseKey(k); }                                      // 关闭键
+    let Some(controls) = result else { return false; };             // 无需迁移
+    log::info!("DTS GEQ 增益刻度已从 1 dB 迁移为 0.1 dB（{} 个控件）", controls.len()); // 日志
+    match dts_com::apply_all(&controls) {                           // 单次 COM 会话下发
+        Ok(report) => schedule_com_sync(controls, report.complete()), // 登记并按需补发
+        Err(e) => { log::warn!("DTS GEQ 迁移 COM 下发失败，将补发: {e}"); schedule_com_sync(controls, false); } // 重试
+    }                                                               // match 结束
+    true                                                            // 已迁移
+}                                                                   // migrate_legacy_gains 结束
 
 /// 标记最新期望值已同步，或启动一次后台补发（COM 控件集瞬态不可用时自动重试）。    // 失败不阻断前台操作
 fn schedule_com_sync(controls: Vec<(String, i32)>, synced: bool) {  // 调度函数
@@ -466,6 +526,16 @@ mod tests {                                                         // 测试模
             assert_eq!(g.len(), EQ_BANDS);                          // 段数正确
             assert!(g.iter().all(|v| (-12.0..=12.0).contains(v)));  // 增益在范围内
         }                                                           // 循环结束
+    }                                                               // 测试结束
+
+    #[test]                                                         // GEQ 0.1 dB 刻度编解码测试
+    fn gain_unit_conversion() {                                     // 测试函数
+        assert_eq!(gain_str(6.0), "60");                            // +6 dB → 60
+        assert_eq!(gain_str(-12.0), "-120");                        // -12 dB → -120
+        assert_eq!(gain_str(20.0), "120");                          // 限幅 +12 dB
+        assert_eq!(gain_from_raw("60"), 6.0);                       // 60 → +6 dB
+        assert_eq!(gain_from_raw("-120"), -12.0);                   // -120 → -12 dB
+        assert_eq!(gain_from_raw("bad"), 0.0);                      // 非法值回落平直
     }                                                               // 测试结束
 
     #[test]                                                         // DTS 参数块解析真机样本
