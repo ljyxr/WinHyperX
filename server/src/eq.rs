@@ -3,7 +3,7 @@
 // 真机链路：DtsHPXV2Apo4Service + HKLM\SOFTWARE\DTS\APO\{endpoint_guid}。    // EQ 与 DTS Headphone:X 参数均在此处实时生效
 
 use crate::dts_com;                                                 // DTS APO4 官方 COM 实时控制通道
-use std::sync::atomic::{AtomicBool, Ordering};                      // 后台补发线程去重
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};           // 后台补发线程去重与意图代次
 use std::sync::{Arc, Mutex};                                        // 待补发期望值保护与退出标志
 use std::thread;                                                    // 后台补发线程
 use std::time::Duration;                                            // 补发退避间隔
@@ -40,6 +40,7 @@ static DESIRED: Mutex<Option<DesiredAudio>> = Mutex::new(None);     // 全局期
 static RETRY_ACTIVE: AtomicBool = AtomicBool::new(false);           // 后台补发线程运行标记
 /// 用户真实意图（仅由 config.json 启动时或用户 PUT 更新）：漂移守卫唯一基准。 // 恢复过程绝不改写它，避免旧值回潮
 static INTENT: Mutex<Option<(std::time::Instant, dts_com::AudioApplySpec)>> = Mutex::new(None); // 用户意图
+static INTENT_GEN: AtomicU64 = AtomicU64::new(0);                   // 意图代次：防止看门狗拿旧意图覆盖新操作
 static DRIFT_RECOVERING: AtomicBool = AtomicBool::new(false);       // 防止 GET 与后台看门狗并发恢复
 
 /// DTS 参数块中的单条「名称=值」记录。                                     // 真机所有条目均为 kind=6（ASCII 字符串）
@@ -469,14 +470,17 @@ pub fn ensure_applied() {                                           // 守卫函
 
 /// 漂移守卫内部实现（调用方已持有去重标记）。                          // 返回注册表/恢复错误
 fn ensure_applied_inner() -> Result<(), String> {                   // 内部函数
-    let snapshot = {                                                // 取出用户真实意图
+    let snapshot = {                                                // 取出用户真实意图与代次
         let guard = INTENT.lock().unwrap_or_else(|e| e.into_inner()); // 加锁
         guard.as_ref().map(|(t, s)| (t.elapsed(), s.clone()))       // 克隆快照与经过时长
     };                                                              // 释放锁
     let Some((elapsed, spec)) = snapshot else { return Ok(()); };   // 尚无下发记录
     if elapsed < Duration::from_secs(2) { return Ok(()); }          // 避免与刚完成的下发重复竞争
+    let gen = INTENT_GEN.load(Ordering::Acquire);                   // 记录当前意图代次
     let curr = read_state();                                        // 读取当前真源
     if matches_state(&curr, &spec) { return Ok(()); }               // 与用户意图一致则直接返回
+    // 读注册表期间用户可能已提交新设定；若代次变化则放弃本次旧意图恢复
+    if INTENT_GEN.load(Ordering::Acquire) != gen { return Ok(()); }
     log::info!("检测到 DTS EQ/DTS 状态漂移，自动按 WinHyperX 设定恢复"); // 日志
     let patch = DtsPatch {                                          // 构造恢复补丁
         eq_enabled: Some(spec.eq_enabled),                          // EQ 开关
@@ -495,6 +499,7 @@ pub fn seed_last_applied(eq_enabled: bool, gains_db: Vec<f32>, dts_enabled: bool
         dts_enabled,                                                // DTS:X 开关
     };                                                              // 请求结束
     *INTENT.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), spec)); // 写入用户意图
+    INTENT_GEN.fetch_add(1, Ordering::AcqRel);                     // 递增代次，作废旧恢复流程
 }                                                                   // seed_last_applied 结束
 
 /// 用户 PUT 成功后登记新意图（漂移守卫据此检测并恢复）。              // 与 apply() 下发记录彻底分离
@@ -572,18 +577,10 @@ pub fn elevate_grant() -> Result<(), String> {                      // 提权函
     { Err("DTS APO 仅支持 Windows".into()) }                        // 返回错误
 }                                                                   // elevate_grant 结束
 
-/// 常用 EQ 预设（与 UI 侧保持一致）。                                        // 返回 10 段整数 dB 增益
+/// 常用 EQ 预设（直接复用 core 的唯一出厂表，避免测试与实现分叉）。           // 返回 10 段整数 dB 增益
 #[cfg(test)]
 pub fn preset_gains(name: &str) -> Option<Vec<f32>> {               // 预设函数
-    let g: [f32; EQ_BANDS] = match name {                           // 匹配名称
-        "平直" => [0.0; EQ_BANDS],                                  // 无修饰
-        "低音增强" => [6.0, 5.0, 4.0, 2.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0], // 强调双音腔低频
-        "人声清晰" => [-2.0, -1.0, 0.0, 2.0, 3.0, 4.0, 2.0, 0.0, -1.0, -1.0], // 人声突出
-        "竞技定位" => [-2.0, -1.0, 0.0, 1.0, 1.0, 2.0, 3.0, 3.0, 2.0, 1.0], // 脚步声定位
-        "Harman 校正" => [4.0, 3.0, 2.0, 0.0, -1.0, -1.0, 0.0, 1.0, 2.0, 1.0], // 近似 Harman 曲线
-        _ => return None,                                           // 未知
-    };                                                              // 匹配结束
-    Some(g.to_vec())                                                // 返回
+    hyperx_core::config::default_preset_gains(name)                 // 委托 core
 }                                                                   // preset_gains 结束
 
 /// 频段展示频率（仅用于 UI 标签，与 EQ_FREQS 同源）。                          // 保留导出供文档与测试
@@ -608,7 +605,7 @@ mod tests {                                                         // 测试模
 
     #[test]                                                         // 预设段数与限幅测试
     fn presets_length() {                                           // 测试函数
-        for name in ["平直", "低音增强", "人声清晰", "竞技定位", "Harman 校正"] { // 遍历
+        for name in hyperx_core::config::PRESET_NAMES {             // 遍历全部 6 个预置（含自定义）
             let g = preset_gains(name).unwrap();                    // 查询
             assert_eq!(g.len(), EQ_BANDS);                          // 段数正确
             assert!(g.iter().all(|v| (-12.0..=12.0).contains(v)));  // 增益在范围内

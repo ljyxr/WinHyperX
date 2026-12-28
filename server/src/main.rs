@@ -10,12 +10,12 @@ mod tray;                                                           // 托盘图
 
 use axum::{                                                         // Axum HTTP 框架
     extract::State,                                                 // 共享状态提取器
-    routing::{get, post},                                           // 路由处理器
+    routing::{get, post, put},                                      // 路由处理器
     Json, Router,                                                   // JSON 提取器与路由器
 };
 use clap::Parser;                                                   // 命令行解析
-use hyperx_api_types::{ApiResult, Empty, EqDto, HeadsetRequest, SettingsDto, StatusDto}; // 共享 DTO
-use hyperx_core::config::{Config, EQ_BANDS};                        // 配置类型
+use hyperx_api_types::{ApiResult, Empty, EqDto, HeadsetRequest, PresetResetRequest, PresetSaveRequest, SettingsDto, StatusDto}; // 共享 DTO
+use hyperx_core::config::{default_presets, default_preset_gains, Config, EQ_BANDS}; // 配置类型与出厂预置
 use hyperx_core::controller::{HeadsetSnapshot, HyperXController};   // 耳机高层控制器
 use hyperx_core::protocol::SleepTimer;                              // 定时器枚举
 use hyperx_core::transport::{MockTransport, RealTransport};        // 传输层
@@ -334,6 +334,8 @@ fn build_router(state: Arc<AppState>) -> Router {                    // 路由�
         .route("/api/settings", get(api_get_settings).put(api_put_settings)) // 全局设置
         .route("/api/headset", post(api_headset))                   // 耳机端硬件设置
         .route("/api/eq", get(api_get_eq).put(api_put_eq))          // EQ 设置
+        .route("/api/eq/preset/save", put(api_save_preset))         // 保存当前曲线到指定预置
+        .route("/api/eq/preset/reset", post(api_reset_preset))      // 恢复指定预置出厂设定
         .route("/api/eq/configure", post(api_configure_eq))         // 首次提权配置 APO
         .route("/api/refresh", post(api_refresh))                   // 立即刷新状态
         .route("/api/sim/battery", post(api_sim_battery))           // 模拟电量（仅模拟模式）
@@ -438,6 +440,8 @@ fn build_eq_dto(state: &AppState) -> EqDto {                         // 辅助�
         dts_authorized: dts.authorized,                             // 是否已授权写权限
         operating_mode: if standalone { "standalone".into() } else { dts.operating_mode }, // 当前运行模式
         standalone,                                                 // 自动降级标记
+        presets: cfg.eq.effective_presets(),                        // 6 个预置当前有效设定（含用户保存修改）
+        preset_defaults: default_presets(),                         // 6 个预置出厂初始设定
     }                                                               // 返回
 }                                                                   // build_eq_dto 结束
 
@@ -473,6 +477,89 @@ async fn api_put_eq(                                                // 处理器
     }                                                               // 释放锁
     Json(ApiResult::ok(build_eq_dto(&state)))                       // 返回最新 EQ
 }                                                                   // api_put_eq 结束
+
+/// 归一化 10 段 EQ 增益（限幅 ±12 dB、长度不足补 0）。                    // 保存与写入共用
+fn normalize_eq_gains(input: Vec<f32>) -> Vec<f32> {                // 归一化函数
+    let mut gains: Vec<f32> = input.into_iter().take(EQ_BANDS).map(|g| g.clamp(-12.0, 12.0)).collect(); // 限幅
+    gains.resize(EQ_BANDS, 0.0);                                    // 补齐 10 段
+    gains                                                           // 返回
+}                                                                   // normalize_eq_gains 结束
+
+/// PUT /api/eq/preset/save                                           // 把当前 10 段曲线保存到指定预置，并同步 DTS APO 真源
+async fn api_save_preset(                                           // 处理器
+    State(state): State<Arc<AppState>>,                             // 共享状态
+    Json(req): Json<PresetSaveRequest>,                             // 请求体
+) -> Json<ApiResult<EqDto>> {                                       // 返回最新 EQ
+    if default_preset_gains(&req.name).is_none() {                  // 未知预置拒绝
+        return Json(ApiResult::err(format!("未知预置：{}", req.name))); // 返回错误
+    }                                                               // 判断结束
+    if state.standalone_cli || !eq::read_state().available {        // 未检测到 DTS APO4 真源
+        return Json(ApiResult::err("未检测到 NGENUITY DTS APO4 驱动，均衡器不可用")); // 拒绝假保存
+    }                                                               // 判断结束
+    let gains = normalize_eq_gains(req.gains_db);                   // 归一化当前曲线
+    let curr = eq::read_state();                                    // 读取当前 EQ/DTS 开关
+    let patch = eq::DtsPatch {                                      // 构造写入补丁
+        eq_enabled: Some(curr.eq_enabled),                          // 保持 EQ 开关
+        gains_db: Some(gains.clone()),                              // 保存后的曲线同步生效
+        dts_enabled: Some(curr.dts_enabled),                        // 保持 DTS 开关
+    };                                                              // 补丁结束
+    let applied = match eq::apply(&patch) {                         // 写 DTS APO 真源
+        Ok(st) => st,                                               // 成功
+        Err(e) => return Json(ApiResult::err(format!("保存预置失败: {e}"))), // 返回错误
+    };                                                              // match 结束
+    eq::set_intent(curr.eq_enabled, gains.clone(), curr.dts_enabled, applied.endpoint_guid); // 登记用户意图
+    {                                                               // 作用域
+        let mut cfg = state.config.lock().unwrap();                 // 配置写锁
+        cfg.eq.presets.insert(req.name.clone(), gains.clone());     // 覆写预置定义（含「自定义」）
+        cfg.eq.preset = req.name;                                   // 当前已保存为该预置
+        cfg.eq.gains_db = gains;                                    // 同步当前增益
+        cfg.eq.enabled = curr.eq_enabled;                           // 同步 EQ 开关
+        cfg.eq.dts_enabled = Some(curr.dts_enabled);                // 同步 DTS 意图
+        drop(cfg);                                                  // 释放
+        state.persist();                                            // 落盘
+    }                                                               // 释放锁
+    Json(ApiResult::ok(build_eq_dto(&state)))                       // 返回最新 EQ
+}                                                                   // api_save_preset 结束
+
+/// POST /api/eq/preset/reset                                         // 恢复某个预置的出厂初始设定；当前生效时同步 DTS APO
+async fn api_reset_preset(                                          // 处理器
+    State(state): State<Arc<AppState>>,                             // 共享状态
+    Json(req): Json<PresetResetRequest>,                            // 请求体
+) -> Json<ApiResult<EqDto>> {                                       // 返回最新 EQ
+    let Some(defaults) = default_preset_gains(&req.name) else {     // 查询出厂设定
+        return Json(ApiResult::err(format!("未知预置：{}", req.name))); // 未知预置拒绝
+    };                                                              // 判断结束
+    let active = state.config.lock().unwrap().eq.preset == req.name; // 该预置是否当前生效
+    if active && (state.standalone_cli || !eq::read_state().available) { // 生效中但无 DTS APO
+        return Json(ApiResult::err("未检测到 NGENUITY DTS APO4 驱动，均衡器不可用")); // 拒绝
+    }                                                               // 判断结束
+    {                                                               // 作用域
+        let mut cfg = state.config.lock().unwrap();                 // 配置写锁
+        cfg.eq.presets.remove(&req.name);                           // 删除用户覆盖，回退出厂值
+        drop(cfg);                                                  // 释放
+        state.persist();                                            // 落盘
+    }                                                               // 释放锁
+    if active {                                                     // 当前生效则需要同步真源
+        let curr = eq::read_state();                                // 当前 EQ/DTS 开关
+        let patch = eq::DtsPatch {                                  // 构造恢复补丁
+            eq_enabled: Some(curr.eq_enabled),                      // 保持 EQ 开关
+            gains_db: Some(defaults.clone()),                       // 出厂 10 段
+            dts_enabled: Some(curr.dts_enabled),                    // 保持 DTS 开关
+        };                                                          // 补丁结束
+        let applied = match eq::apply(&patch) {                     // 写 DTS APO 真源
+            Ok(st) => st,                                           // 成功
+            Err(e) => return Json(ApiResult::err(format!("重置预置失败: {e}"))), // 返回错误
+        };                                                          // match 结束
+        eq::set_intent(curr.eq_enabled, defaults.clone(), curr.dts_enabled, applied.endpoint_guid); // 登记意图
+        let mut cfg = state.config.lock().unwrap();                 // 配置写锁
+        cfg.eq.gains_db = defaults;                                 // 同步当前增益
+        cfg.eq.enabled = curr.eq_enabled;                           // 同步 EQ 开关
+        cfg.eq.dts_enabled = Some(curr.dts_enabled);                // 同步 DTS 意图
+        drop(cfg);                                                  // 释放
+        state.persist();                                            // 落盘
+    }                                                               // 判断结束
+    Json(ApiResult::ok(build_eq_dto(&state)))                       // 返回最新 EQ
+}                                                                   // api_reset_preset 结束
 
 /// POST /api/eq/configure                                            // 一次性授予当前用户对 DTS APO 键的写权限
 async fn api_configure_eq(State(state): State<Arc<AppState>>) -> Json<ApiResult<Empty>> { // 处理器

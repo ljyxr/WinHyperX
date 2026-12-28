@@ -2,7 +2,8 @@
 // WinHyperX Leptos UI（CSR / WASM）：仅与本地 Axum 服务通信，固定 400px 深色卡片风格。 // 页面：概述 / 电源与音频 / 均衡器 / 设置
 
 use leptos::*;                                                      // Leptos 响应式与 view! 宏
-use hyperx_api_types::{ApiResult, Empty, EqDto, HeadsetRequest, SettingsDto, StatusDto}; // 共享 DTO
+use hyperx_api_types::{ApiResult, Empty, EqDto, HeadsetRequest, PresetResetRequest, PresetSaveRequest, SettingsDto, StatusDto}; // 共享 DTO
+use std::collections::BTreeMap;                                     // EqDto 只读预置表字段占位
 use wasm_bindgen::JsCast;                                           // JsValue 类型转换
 use wasm_bindgen_futures::spawn_local;                              // WASM 异步任务
 use web_sys::RequestInit;                                           // Fetch 请求选项
@@ -109,8 +110,8 @@ fn eq_curve_points(gains: &[f32]) -> String {                        // 曲线�
     pts.join(" ")                                                   // 返回 polyline points
 }                                                                   // eq_curve_points 结束
 
-/// 预设名称列表（与服务端 eq.rs 保持一致）。                                  // 供 UI 渲染芯片按钮
-const PRESETS: [&str; 5] = ["平直", "低音增强", "人声清晰", "竞技定位", "Harman 校正"]; // 预设表
+/// 预设名称列表（与 hyperx-core/config.rs 的 PRESET_NAMES 保持一致，含「自定义」）。 // 供 UI 渲染预置卡片
+const PRESETS: [&str; 6] = ["平直", "低音增强", "人声清晰", "竞技定位", "Harman 校正", "自定义"]; // 预置表
 
 #[component]                                                        // Leptos 主组件
 fn App() -> impl IntoView {                                         // 组件函数
@@ -224,6 +225,8 @@ fn App() -> impl IntoView {                                         // 组件函
             dts_authorized: false,                                  // 只读字段由服务端回填
             operating_mode: String::new(),                          // 只读字段由服务端回填
             standalone: false,                                      // 只读字段由服务端回填
+            presets: BTreeMap::new(),                               // 只读字段由服务端回填
+            preset_defaults: BTreeMap::new(),                       // 只读字段由服务端回填
         };                                                          // 构造结束
         let body = serde_json::to_string(&dto).unwrap_or_default(); // 序列化
         let n = notify;                                             // 提示
@@ -251,6 +254,52 @@ fn App() -> impl IntoView {                                         // 组件函
             }                                                       // 匹配结束
         });                                                         // 任务结束
     };                                                              // save_eq 结束
+
+    // 保存当前曲线到指定预置：写入预设表并同步 DTS APO；序号丢弃在途旧写入响应。 // 每个预置卡片下的「保存」调用
+    let save_preset = move |name: String| {                         // 闭包
+        let req = PresetSaveRequest { name: name.clone(), gains_db: eq_gains.get() }; // 当前滑块值
+        let body = serde_json::to_string(&req).unwrap_or_default(); // 序列化
+        let seq = EQ_SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1; // 序号
+        let n = notify; let e = set_eq;                             // 提示与 EQ 状态
+        let eg = set_eq_gains; let ee = set_eq_enabled;             // 表单句柄
+        let de = set_dts_enabled; let pr = set_eq_preset;           // 更多表单句柄
+        spawn_local(async move {                                    // 异步保存
+            match api_call::<EqDto>("api/eq/preset/save", "PUT", Some(&body)).await { // 请求
+                Ok(v) => {                                          // 成功
+                    if seq == EQ_SAVE_SEQ.load(std::sync::atomic::Ordering::Relaxed) { // 采纳最新响应
+                        eg.set(v.gains_db.clone()); ee.set(v.enabled); // 同步滑块与 EQ 开关
+                        de.set(v.dts_enabled); pr.set(v.preset.clone()); // 同步 DTS 开关与预置高亮
+                        e.set(Some(v));                             // 更新预置表
+                        n(format!("「{name}」已保存当前 EQ 设置"));   // 提示
+                    }                                               // 判断结束
+                }                                                   // 成功结束
+                Err(err) => n(format!("保存预置失败：{err}")),        // 失败
+            }                                                       // 匹配结束
+        });                                                         // 任务结束
+    };                                                              // save_preset 结束
+
+    // 恢复某个预置的出厂初始设定；若它是当前生效预置则同步 DTS APO。          // 每个预置卡片下的「重置」调用
+    let reset_preset = move |name: String| {                        // 闭包
+        let req = PresetResetRequest { name: name.clone() };        // 请求体
+        let body = serde_json::to_string(&req).unwrap_or_default(); // 序列化
+        let seq = EQ_SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1; // 序号
+        let n = notify; let e = set_eq;                             // 提示与 EQ 状态
+        let eg = set_eq_gains; let ee = set_eq_enabled;             // 表单句柄
+        let de = set_dts_enabled; let pr = set_eq_preset;           // 更多表单句柄
+        spawn_local(async move {                                    // 异步重置
+            match api_call::<EqDto>("api/eq/preset/reset", "POST", Some(&body)).await { // 请求
+                Ok(v) => {                                          // 成功
+                    if seq == EQ_SAVE_SEQ.load(std::sync::atomic::Ordering::Relaxed) { // 采纳最新响应
+                        eg.set(v.gains_db.clone()); ee.set(v.enabled); // 同步滑块与 EQ 开关
+                        de.set(v.dts_enabled); pr.set(v.preset.clone()); // 同步 DTS 开关与预置高亮
+                        e.set(Some(v));                             // 更新预置表
+                        n(format!("「{name}」已恢复初始设定"));       // 提示
+                    }                                               // 判断结束
+                }                                                   // 成功结束
+                Err(err) => n(format!("重置预置失败：{err}")),        // 失败
+            }                                                       // 匹配结束
+        });                                                         // 任务结束
+    };                                                              // reset_preset 结束
 
     view! {                                                         // 主视图开始
         <div class="app">                                           // 400px 固定主容器
@@ -421,27 +470,39 @@ fn App() -> impl IntoView {                                         // 组件函
                                             f(next, eq_gains.get(), eq_preset.get(), dts_enabled.get()); // 保存
                                         }></button>                 // 开关结束
                                     </div>                          // EQ 开关行结束
-                                    <div class="eq-presets">        // 预设芯片
-                                        {PRESETS.iter().map(|name| { // 遍历预设
+                                    <div class="eq-presets">        // 预置卡片组（6 项，含「自定义」）
+                                        {PRESETS.iter().map(|name| { // 遍历预置
                                             let nm = *name;         // 复制静态字符串
-                                            let active = move || eq_preset.get() == nm; // 是否选中
-                                            view! {                 // 预设按钮
-                                                <button class="chip" class:active=active on:click=move |_| { // 点击
-                                                    let gains: Vec<f32> = match nm { // 预设增益（与服务端 eq.rs 一致）
-                                                        "低音增强" => vec![6.0, 5.0, 4.0, 2.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0], // 低音
-                                                        "人声清晰" => vec![-2.0, -1.0, 0.0, 2.0, 3.0, 4.0, 2.0, 0.0, -1.0, -1.0], // 人声
-                                                        "竞技定位" => vec![-2.0, -1.0, 0.0, 1.0, 1.0, 2.0, 3.0, 3.0, 2.0, 1.0], // 竞技
-                                                        "Harman 校正" => vec![4.0, 3.0, 2.0, 0.0, -1.0, -1.0, 0.0, 1.0, 2.0, 1.0], // Harman
-                                                        _ => vec![0.0; 10], // 平直
-                                                    };              // 匹配结束
-                                                    set_eq_gains.set(gains.clone()); // 同步滑块
-                                                    set_eq_preset.set(nm.to_string()); // 同步预设名
-                                                    let f = save_eq; // 保存函数
-                                                    f(eq_enabled.get(), gains, nm.to_string(), dts_enabled.get()); // 写入 DTS APO
-                                                }>{nm}</button>     // 按钮文案
+                                            let active = move || eq_preset.get() == nm; // 是否当前生效
+                                            let state = eq;         // 读取预置表的信号
+                                            let modified = move || -> bool { // 是否已被用户保存修改
+                                                let Some(v) = state.get() else { return false; }; // 未加载则无标记
+                                                let (Some(cur), Some(def)) = (v.presets.get(nm), v.preset_defaults.get(nm)) else { return false; }; // 缺表视为未修改
+                                                cur != def           // 有差异说明已保存修改
+                                            };                      // 判断结束
+                                            let e = eq;             // 应用预置时读取当前设定表
+                                            let eg = set_eq_gains; let pr = set_eq_preset; // 表单写句柄
+                                            let sp = save_preset; let rp = reset_preset; // 保存/重置动作
+                                            view! {                 // 单张预置卡片
+                                                <div class="eq-preset-card" class:active=active class:modified=modified> // 卡片
+                                                    <button class="eq-preset-name" on:click=move |_| { // 应用该预置
+                                                        let gains = e.get() // 读取服务端预置表
+                                                            .and_then(|v| v.presets.get(nm).cloned()) // 已保存值优先
+                                                            .unwrap_or_else(|| vec![0.0; 10]); // 未加载兜底平直
+                                                        eg.set(gains.clone()); // 同步滑块
+                                                        pr.set(nm.to_string()); // 同步预置高亮
+                                                        let f = save_eq; // 下发函数
+                                                        f(eq_enabled.get(), gains, nm.to_string(), dts_enabled.get()); // 写入 DTS APO
+                                                    }>{nm}</button> // 预置名称结束
+                                                    <div class="eq-preset-actions"> // 保存/重置行
+                                                        <button class="eq-mini" on:click=move |_| sp(nm.to_string())>"保存"</button> // 保存当前曲线到该预置
+                                                        <button class="eq-mini" on:click=move |_| rp(nm.to_string())>"重置"</button> // 恢复出厂设定
+                                                    </div>          // 操作行结束
+                                                </div>              // 卡片结束
                                             }                       // 视图结束
-                                        }).collect_view()}          // 预设结束
-                                    </div>                          // 预设芯片结束
+                                        }).collect_view()}          // 预置结束
+                                    </div>                          // 预置卡片组结束
+                                    <div class="sub" style="margin:-8px 0 10px; font-size:11px;">"点名称应用 · 保存当前曲线到该预置 · 重置恢复初始设定"</div> // 操作说明
                                     <svg class="eq-curve" viewBox="0 0 360 110" preserveAspectRatio="none"> // 频响曲线
                                         <line x1="8" y1="55" x2="352" y2="55" stroke="#3a404c" stroke-width="1" stroke-dasharray="4 4" /> // 0dB 中线
                                         <polyline points=move || eq_curve_points(&eq_gains.get()) fill="none" stroke="var(--green)" stroke-width="2.2" stroke-linejoin="round" /> // 曲线
@@ -454,6 +515,7 @@ fn App() -> impl IntoView {                                         // 组件函
                                                     <input type="range" min="-12" max="12" step="1" // 增益滑块（DTS GEQ 为整数 dB）
                                                         prop:value=move || eq_gains.get().get(i).copied().unwrap_or(0.0).to_string() // 当前值
                                                         on:input=move |ev| { // 拖动中更新曲线
+                                                            EQ_SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed); // 立即作废在途写入响应，避免预设名被拽回
                                                             let v = event_target_value(&ev).parse().unwrap_or(0.0); // 解析
                                                             set_eq_gains.update(|g| { if let Some(slot) = g.get_mut(i) { *slot = v; } }); // 更新
                                                             set_eq_preset.set("自定义".to_string()); // 标记为自定义

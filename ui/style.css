@@ -626,8 +626,41 @@ input[type="range"] { width: 100%; accent-color: var(--green); }                
 .hx-status-item .v.on { color: var(--green); }
 .seg-row { display: flex; gap: 6px; flex-wrap: nowrap; }
 .seg-row .chip { flex: 1; text-align: center; }
-.eq-presets { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 5px; margin-bottom: 14px; } /* 预设芯片组：一排 5 项 */
-.eq-presets .chip { padding: 7px 2px; font-size: 11px; white-space: nowrap; text-align: center; } /* 紧凑预设按钮 */
+/* 预置卡片组：3 列 × 2 行（含「自定义」），每张卡下方带保存/重置 */
+.eq-presets { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-bottom: 12px; }
+.eq-preset-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-2);
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  position: relative;
+}
+.eq-preset-card.active { border-color: var(--green); background: rgba(30, 215, 96, 0.10); }
+.eq-preset-card.modified::after {
+  content: "";
+  position: absolute;
+  top: 5px; right: 5px;
+  width: 5px; height: 5px;
+  border-radius: 50%;
+  background: var(--green);
+}
+.eq-preset-name {
+  width: 100%; padding: 6px 2px; border: 0; border-radius: 5px;
+  background: transparent; color: var(--text); cursor: pointer;
+  font-size: 12px; font-weight: 600; white-space: nowrap; text-align: center;
+}
+.eq-preset-card.active .eq-preset-name { color: var(--green); }
+.eq-preset-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+.eq-mini {
+  padding: 4px 0; border: 1px solid var(--border); border-radius: 5px;
+  background: #14171c; color: var(--muted); cursor: pointer;
+  font-size: 11px; font-weight: 500; line-height: 1.2; transition: .15s;
+}
+.eq-mini:hover { border-color: var(--green-dim); color: var(--text); }
+.eq-mini:active { background: #1d2229; }
 .eq-row {
   display: grid;
   grid-template-columns: 58px 1fr 56px;

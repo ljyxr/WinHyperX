@@ -3,6 +3,7 @@
 
 use crate::protocol::SleepTimer;                                    // 自动关机定时器类型
 use serde::{Deserialize, Serialize};                                // 序列化派生
+use std::collections::BTreeMap;                                     // 预置覆盖表（按名称有序）
 use std::path::PathBuf;                                             // 路径类型
 
 /// 10 段 EQ 的增益数组（dB，索引 0..10 对应 31Hz..16kHz）。               // 通过 DTS APO4 生效，独立模式下保存在本地配置
@@ -11,6 +12,29 @@ pub const EQ_BANDS: usize = 10;                                     // 频段数
 pub const EQ_FREQS: [u32; EQ_BANDS] = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]; // 频率表
 /// 单个频段允许的最大增益（dB）。                                        // UI 滑块 ±12 dB
 pub const EQ_MAX_GAIN: f32 = 12.0;                                  // 增益上限
+/// 预置名称表（「自定义」与内置预置同级，用户保存的曲线存放在 presets 覆盖表中）。 // 前后端与 API 共用
+pub const PRESET_NAMES: [&str; 6] = [                                // 6 个预置
+    "平直", "低音增强", "人声清晰", "竞技定位", "Harman 校正", "自定义", // 顺序即 UI 展示顺序
+];                                                                  // 表结束
+
+/// 某个预置的出厂初始 10 段 dB 设定；未知名称返回 None。                   // 「重置」据此恢复
+pub fn default_preset_gains(name: &str) -> Option<Vec<f32>> {       // 查询函数
+    let g: [f32; EQ_BANDS] = match name {                           // 匹配名称
+        "平直" => [0.0; EQ_BANDS],                                  // 无修饰
+        "低音增强" => [6.0, 5.0, 4.0, 2.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0], // 强调双音腔低频
+        "人声清晰" => [-2.0, -1.0, 0.0, 2.0, 3.0, 4.0, 2.0, 0.0, -1.0, -1.0], // 人声突出
+        "竞技定位" => [-2.0, -1.0, 0.0, 1.0, 1.0, 2.0, 3.0, 3.0, 2.0, 1.0], // 脚步声定位
+        "Harman 校正" => [4.0, 3.0, 2.0, 0.0, -1.0, -1.0, 0.0, 1.0, 2.0, 1.0], // 近似 Harman 曲线
+        "自定义" => [0.0; EQ_BANDS],                                // 自定义出厂为平直
+        _ => return None,                                           // 未知预置
+    };                                                              // 匹配结束
+    Some(g.to_vec())                                                // 返回副本
+}                                                                   // default_preset_gains 结束
+
+/// 全部预置的出厂初始设定表。                                            // 供 GET /api/eq 下发给前端
+pub fn default_presets() -> BTreeMap<String, Vec<f32>> {            // 构造函数
+    PRESET_NAMES.iter().filter_map(|n| default_preset_gains(n).map(|g| (n.to_string(), g))).collect() // 收集
+}                                                                   // default_presets 结束
 
 /// 全局配置结构。                                                     // 字段均带 serde default，兼容旧版本文件
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -62,6 +86,8 @@ pub struct EqSettings {                                             // EQ 配置
     pub preset: String,                                             // 当前预设名（平直/低音/人声/竞技/自定义）
     #[serde(default)]                                               // 用户显式设定过的 DTS:X 开关；None 表示沿用驱动当前值
     pub dts_enabled: Option<bool>,                                  // 持久化 DTS Headphone:X，防止重启或 NGENUITY 回放覆盖
+    #[serde(default)]                                               // 用户对预置的覆盖值（含「自定义」保存的曲线）
+    pub presets: BTreeMap<String, Vec<f32>>,                        // 键为预置名，值为 10 段 dB；未覆盖项用出厂默认
 }                                                                   // 结构体结束
 
 fn default_preamp() -> f32 { -6.0 }                                 // 默认预放大 -6 dB
@@ -76,6 +102,7 @@ impl Default for EqSettings {                                       // 默认 EQ
             gains_db: default_gains(),                              // 10 段增益
             preset: default_preset(),                               // 预设名
             dts_enabled: None,                                      // 首次启动沿用驱动当前 DTS 状态
+            presets: BTreeMap::new(),                               // 尚无用户保存的预置修改
         }                                                           // 返回
     }                                                               // default 结束
 }                                                                   // impl 结束
@@ -89,6 +116,21 @@ impl EqSettings {                                                   // EQ 辅助
         }                                                           // 循环结束
         gains                                                       // 返回
     }                                                               // normalized_gains 结束
+
+    /// 某个预置当前生效的 10 段 dB（用户保存值优先，否则出厂默认）。         // 未知预置返回 None
+    pub fn preset_gains(&self, name: &str) -> Option<Vec<f32>> {     // 查询函数
+        let fallback = default_preset_gains(name)?;                 // 未知预置直接拒绝
+        let raw = match self.presets.get(name) {                    // 查找用户覆盖
+            Some(v) if v.len() == EQ_BANDS => v.clone(),            // 长度正确则采用
+            _ => fallback,                                          // 否则回退出厂值
+        };                                                          // 匹配结束
+        Some(raw.into_iter().map(|g| g.clamp(-EQ_MAX_GAIN, EQ_MAX_GAIN)).collect()) // 限幅
+    }                                                               // preset_gains 结束
+
+    /// 全部 6 个预置当前生效的设定表（供 GET /api/eq 下发前端）。            // 含「自定义」与用户保存值
+    pub fn effective_presets(&self) -> BTreeMap<String, Vec<f32>> { // 构造函数
+        PRESET_NAMES.iter().filter_map(|n| self.preset_gains(n).map(|g| (n.to_string(), g))).collect() // 收集
+    }                                                               // effective_presets 结束
 }                                                                   // impl 结束
 
 impl Default for Config {                                           // 默认配置

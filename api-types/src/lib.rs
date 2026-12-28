@@ -2,6 +2,7 @@
 // 前后端共享 DTO（Lean 类型定义，避免前端手写 JSON 字段出错）。             // 与 WinRazer api-types 同构
 
 use serde::{Deserialize, Serialize};                                // 序列化派生
+use std::collections::BTreeMap;                                     // 预置增益表
 
 /// 耳机实时状态 DTO。                                                  // GET /api/status 返回
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -49,6 +50,23 @@ pub struct EqDto {                                                  // EQ 结构
     pub operating_mode: String,                                     // 如 APO4-Game1
     #[serde(default)]                                               // 只读：是否处于不依赖 NGENUITY 驱动的独立模式
     pub standalone: bool,                                           // true=本地配置/HID 独立运行，不加载 DTS APO4
+    #[serde(default)]                                               // 只读：6 个预置当前有效 10 段增益（含用户保存的修改）
+    pub presets: BTreeMap<String, Vec<f32>>,                        // UI 点击预置/显示保存状态用
+    #[serde(default)]                                               // 只读：6 个预置出厂初始 10 段增益
+    pub preset_defaults: BTreeMap<String, Vec<f32>>,                // UI「重置」用
+}                                                                   // 结构体结束
+
+/// 保存某个预置的当前增益。                                             // PUT /api/eq/preset/save
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PresetSaveRequest {                                      // 保存请求
+    pub name: String,                                               // 预置名（含「自定义」）
+    pub gains_db: Vec<f32>,                                         // 要保存的 10 段 dB
+}                                                                   // 结构体结束
+
+/// 重置某个预置为出厂初始设定。                                         // POST /api/eq/preset/reset
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PresetResetRequest {                                     // 重置请求
+    pub name: String,                                               // 预置名（含「自定义」）
 }                                                                   // 结构体结束
 
 /// 统一 API 包装（成功返回 data，失败返回 error 文案）。                    // 前端统一处理
