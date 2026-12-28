@@ -51,12 +51,6 @@ pub struct EqDto {                                                  // EQ 结构
     pub standalone: bool,                                           // true=本地配置/HID 独立运行，不加载 DTS APO4
 }                                                                   // 结构体结束
 
-/// 音频后端模式切换请求。                                              // POST /api/audio-mode
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct AudioModeRequest {                                       // 请求结构
-    pub standalone: bool,                                           // true=强制独立模式；false=检测到 DTS APO4 时自动启用
-}                                                                   // 结构体结束
-
 /// 统一 API 包装（成功返回 data，失败返回 error 文案）。                    // 前端统一处理
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ApiResult<T> {                                           // 包装结构

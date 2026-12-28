@@ -2,7 +2,7 @@
 // WinHyperX Leptos UI（CSR / WASM）：仅与本地 Axum 服务通信，固定 400px 深色卡片风格。 // 页面：概述 / 电源与音频 / 均衡器 / 设置
 
 use leptos::*;                                                      // Leptos 响应式与 view! 宏
-use hyperx_api_types::{ApiResult, AudioModeRequest, Empty, EqDto, HeadsetRequest, SettingsDto, StatusDto}; // 共享 DTO
+use hyperx_api_types::{ApiResult, Empty, EqDto, HeadsetRequest, SettingsDto, StatusDto}; // 共享 DTO
 use wasm_bindgen::JsCast;                                           // JsValue 类型转换
 use wasm_bindgen_futures::spawn_local;                              // WASM 异步任务
 use web_sys::RequestInit;                                           // Fetch 请求选项
@@ -229,31 +229,12 @@ fn App() -> impl IntoView {                                         // 组件函
         spawn_local(async move {                                    // 异步保存
             match api_call::<EqDto>("api/eq", "PUT", Some(&body)).await { // PUT
                 Ok(v) => {                                          // 成功
-                    let msg = if v.standalone { "独立模式：EQ 参数已保存到本地" } else { "DTS 音频设置已生效" }; // 模式文案
-                    e.set(Some(v)); n(msg.to_string());             // 更新并提示
+                    e.set(Some(v)); n("DTS 音频设置已生效".to_string()); // 更新并提示
                 }                                                   // 成功结束
                 Err(err) => n(format!("应用音频设置失败：{err}")),    // 失败
             }                                                       // 匹配结束
         });                                                         // 任务结束
     };                                                              // save_eq 结束
-
-    // 切换音频后端模式（独立模式不依赖 NGENUITY / DTS APO4 驱动）。           // 立即持久化并刷新 EQ 状态
-    let save_audio_mode = move |standalone: bool| {                 // 切换闭包
-        let body = serde_json::to_string(&AudioModeRequest { standalone }).unwrap_or_default(); // 序列化
-        let n = notify;                                             // 提示函数
-        let e = set_eq;                                             // EQ 状态写句柄
-        let ee = set_eq_enabled; let de = set_dts_enabled; let eg = set_eq_gains; let pr = set_eq_preset; // 表单句柄
-        spawn_local(async move {                                    // 异步请求
-            match api_call::<EqDto>("api/audio-mode", "POST", Some(&body)).await { // 切换模式
-                Ok(v) => {                                          // 成功
-                    eg.set(v.gains_db.clone()); ee.set(v.enabled); de.set(v.dts_enabled); pr.set(v.preset.clone()); // 同步表单
-                    e.set(Some(v));                                 // 保存模式状态
-                    n(if standalone { "已切换独立模式（无需 NGENUITY 驱动）".into() } else { "已切换 NGENUITY DTS 模式".into() }); // 提示
-                }                                                   // 成功结束
-                Err(err) => n(format!("切换运行模式失败：{err}")),   // 失败
-            }                                                       // 匹配结束
-        });                                                         // 任务结束
-    };                                                              // save_audio_mode 结束
 
     view! {                                                         // 主视图开始
         <div class="app">                                           // 400px 固定主容器
@@ -388,122 +369,111 @@ fn App() -> impl IntoView {                                         // 组件函
                     </Card>                                         // 麦克风卡片结束
                 </Show>                                             // 电源与音频结束
                 <Show when=move || tab.get() == 2 fallback=|| ()>   // 音频与均衡器页
-                    <Card title="DTS Headphone:X 与 10 段均衡器" hint="Audio"> // 音频卡片
-                        {move || {                                  // 音频后端模式切换
-                            let standalone = eq.get().map(|v| v.standalone).unwrap_or(false); // 当前是否独立模式
-                            let f = save_audio_mode;                // 切换函数
-                            view! {                                 // 视图
-                                <div class="row" style="align-items:center; justify-content:space-between; margin-bottom:12px;"> // 模式行
-                                    <div>                           // 文案
-                                        <div style="font-size:13px; font-weight:600;">"独立模式（无需 NGENUITY 驱动）"</div> // 标题
-                                        <div class="sub">{if standalone { "仅 HID 硬件控制 + 本地 EQ 配置，不加载 DTS APO4" } else { "已接入 NGENUITY DTS APO4，系统级 EQ 与空间音效实时生效" }}</div> // 说明
-                                    </div>                          // 文案结束
-                                    <button class="switch" class:on=move || standalone on:click=move |_| f(!standalone)></button> // 切换按钮
-                                </div>                              // 模式行结束
-                            }                                       // 视图结束
-                        }}                                          // 模式切换结束
-                        <div class="row" style="align-items:center; justify-content:space-between; margin-bottom:10px;"> // DTS 开关行
-                            <div>                                   // 文案块
-                                <div style="font-size:13px; font-weight:600;">"DTS Headphone:X 空间音效"</div> // 标题
-                                <div class="sub">{move || if eq.get().map(|v| v.standalone).unwrap_or(false) { "独立模式下不可用" } else { "与 NGENUITY 共用同一驱动，实时生效" }}</div> // 说明
-                            </div>                                  // 文案结束
-                            <button class="switch" class:on=move || dts_enabled.get() disabled=move || eq.get().map(|v| v.standalone).unwrap_or(true) on:click=move |_| { // 开关
-                                let next = !dts_enabled.get();       // 取反
-                                set_dts_enabled.set(next);           // 更新信号
-                                let f = save_eq;                    // 复制保存函数
-                                f(eq_enabled.get(), eq_gains.get(), eq_preset.get(), next); // 保存
-                            }></button>                             // 开关结束
-                        </div>                                      // DTS 开关行结束
-                        <div class="row" style="align-items:center; justify-content:space-between; margin-bottom:12px;"> // EQ 开关行
-                            <span style="font-size:13px; font-weight:600;">"启用 10 段均衡器"</span> // 标签
-                            <button class="switch" class:on=move || eq_enabled.get() on:click=move |_| { // 开关
-                                let next = !eq_enabled.get();       // 取反
-                                set_eq_enabled.set(next);           // 更新信号
-                                let f = save_eq;                    // 复制保存函数
-                                f(next, eq_gains.get(), eq_preset.get(), dts_enabled.get()); // 保存
-                            }></button>                             // 开关结束
-                        </div>                                      // EQ 开关行结束
-                        <div class="eq-presets">                    // 预设芯片
-                            {PRESETS.iter().map(|name| {            // 遍历预设
-                                let nm = *name;                     // 复制静态字符串
-                                let active = move || eq_preset.get() == nm; // 是否选中
-                                view! {                             // 预设按钮
-                                    <button class="chip" class:active=active on:click=move |_| { // 点击
-                                        let gains: Vec<f32> = match nm { // 预设增益（与服务端 eq.rs 一致）
-                                            "低音增强" => vec![6.0, 5.0, 4.0, 2.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0], // 低音
-                                            "人声清晰" => vec![-2.0, -1.0, 0.0, 2.0, 3.0, 4.0, 2.0, 0.0, -1.0, -1.0], // 人声
-                                            "竞技定位" => vec![-2.0, -1.0, 0.0, 1.0, 1.0, 2.0, 3.0, 3.0, 2.0, 1.0], // 竞技
-                                            "Harman 校正" => vec![4.0, 3.0, 2.0, 0.0, -1.0, -1.0, 0.0, 1.0, 2.0, 1.0], // Harman
-                                            _ => vec![0.0; 10],     // 平直
-                                        };                          // 匹配结束
-                                        set_eq_gains.set(gains.clone()); // 同步滑块
-                                        set_eq_preset.set(nm.to_string()); // 同步预设名
-                                        let f = save_eq;            // 保存函数
-                                        f(eq_enabled.get(), gains, nm.to_string(), dts_enabled.get()); // 写入 DTS APO
-                                    }>{nm}</button>                 // 按钮文案
-                                }                                   // 视图结束
-                            }).collect_view()}                      // 预设结束
-                        </div>                                      // 预设芯片结束
-                        <svg class="eq-curve" viewBox="0 0 360 110" preserveAspectRatio="none"> // 频响曲线
-                            <line x1="8" y1="55" x2="352" y2="55" stroke="#3a404c" stroke-width="1" stroke-dasharray="4 4" /> // 0dB 中线
-                            <polyline points=move || eq_curve_points(&eq_gains.get()) fill="none" stroke="var(--green)" stroke-width="2.2" stroke-linejoin="round" /> // 曲线
-                        </svg>                                      // 曲线结束
-                        <div style="margin-top:12px;">              // 滑块列表
-                            {[31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000].into_iter().enumerate().map(|(i, freq)| { // 10 段
-                                view! {                             // 单段
-                                    <div class="eq-row">            // 行
-                                        <span class="freq">{if freq >= 1000 { format!("{}k", freq / 1000) } else { format!("{freq}") }}</span> // 频率标签
-                                        <input type="range" min="-12" max="12" step="1" // 增益滑块（DTS GEQ 为整数 dB）
-                                            prop:value=move || eq_gains.get().get(i).copied().unwrap_or(0.0).to_string() // 当前值
-                                            on:input=move |ev| {    // 拖动中更新曲线
-                                                let v = event_target_value(&ev).parse().unwrap_or(0.0); // 解析
-                                                set_eq_gains.update(|g| { if let Some(slot) = g.get_mut(i) { *slot = v; } }); // 更新
-                                                set_eq_preset.set("自定义".to_string()); // 标记为自定义
-                                            }                       // on:input 结束
-                                            on:change=move |_| {    // 松开时写入 DTS APO
-                                                let f = save_eq;    // 保存函数
-                                                f(eq_enabled.get(), eq_gains.get(), eq_preset.get(), dts_enabled.get()); // 保存
-                                            }                       // on:change 结束
-                                        />                          // 滑块结束
-                                        <span class="gain">{move || format!("{:+.0}dB", eq_gains.get().get(i).copied().unwrap_or(0.0))}</span> // 数值
-                                    </div>                          // 行结束
-                                }                                   // 视图结束
-                            }).collect_view()}                      // 10 段结束
-                        </div>                                      // 滑块列表结束
-                        {move || {                                  // DTS APO 状态与一次性授权
-                            let e = eq.get();                       // 读取 EQ 状态
-                            let standalone = e.as_ref().map(|v| v.standalone).unwrap_or(true); // 是否独立模式
+                    <Card title="10 段均衡器与 DTS Headphone:X" hint="Audio"> // 音频卡片
+                        {move || {                                  // 按 DTS APO4 检测结果渲染控件
+                            let e = eq.get();                       // 读取 EQ 真源状态
+                            let standalone = e.as_ref().map(|v| v.standalone).unwrap_or(true); // 是否未检测到 DTS APO4
                             let available = e.as_ref().map(|v| v.dts_available).unwrap_or(false); // 是否检测到 DTS APO
                             let authorized = e.as_ref().map(|v| v.dts_authorized).unwrap_or(false); // 是否已授权
                             let mode = e.as_ref().map(|v| v.operating_mode.clone()).unwrap_or_default(); // 当前模式
                             view! {                                 // 视图
-                                <div class="notice">                // 提示区
-                                    <strong>{if standalone { "独立模式：" } else { "DTS APO4 状态：" }}</strong> // 标题
+                                <div class="notice">                // 驱动状态提示
+                                    <strong>{if standalone { "未检测到 DTS APO4：" } else { "DTS APO4 已连接：" }}</strong> // 标题
                                     {if standalone {
-                                        "不依赖 NGENUITY 驱动；电量、定时器、侧音、语音提示与低电量提醒全部正常，EQ 参数仅保存在本地配置，安装 NGENUITY DTS APO4 后可切回系统级 EQ".to_string()
+                                        "耳机 HID 控制、电量与低电量提醒均正常；均衡器与 DTS 空间音效需要 NGENUITY DTS APO4 驱动，当前不可用。".to_string()
                                     } else if authorized {
-                                        format!("已授权 · 当前模式 {mode} · 调节即时生效")
+                                        format!("当前模式 {mode} · 调节直接写入驱动并即时生效")
                                     } else {
                                         "已检测到，需授权一次才能调节".to_string()
                                     }} // 状态文案
-                                    <Show when=move || !standalone fallback=|| ()> // 仅 DTS 模式显示冲突提示
+                                    <Show when=move || !standalone fallback=|| ()> // 仅驱动可用时显示冲突提示
                                         <br/>                       // 换行
-                                        "本页直接读写 NGENUITY 使用的 DTS APO4 参数，与 NGENUITY 双向同步；请勿再安装 Equalizer APO 等冲突软件。" // 说明
+                                        "与 NGENUITY 共用同一套参数，请勿再安装 Equalizer APO 等冲突软件。" // 说明
                                     </Show>                         // 条件结束
                                 </div>                              // 提示结束
                                 <Show when=move || available && !authorized fallback=|| ()> // 未授权时显示按钮
-                                        <button class="btn primary" style="margin-top:10px;" on:click=move |_| { // 授权按钮
-                                            let n = notify;         // 提示
-                                            spawn_local(async move { // 异步请求
-                                                match api_call::<Empty>("api/eq/configure", "POST", None).await { // 请求授权
-                                                    Ok(_) => n("已请求管理员授权，确认后即可免提权调节 EQ 与 DTS".into()), // 成功
-                                                    Err(err) => n(format!("授权失败：{err}")), // 失败
-                                                }                   // 匹配结束
-                                            });                     // 任务结束
-                                        }>"授权音频控制（仅一次）"</button> // 按钮结束
+                                    <button class="btn primary" style="margin-top:10px;" on:click=move |_| { // 授权按钮
+                                        let n = notify;             // 提示
+                                        spawn_local(async move {    // 异步请求
+                                            match api_call::<Empty>("api/eq/configure", "POST", None).await { // 请求授权
+                                                Ok(_) => n("已请求管理员授权，确认后即可免提权调节 EQ 与 DTS".into()), // 成功
+                                                Err(err) => n(format!("授权失败：{err}")), // 失败
+                                            }                       // 匹配结束
+                                        });                         // 任务结束
+                                    }>"授权音频控制（仅一次）"</button> // 按钮结束
                                 </Show>                             // 条件结束
+                                <Show when=move || !standalone fallback=|| ()> // 仅驱动可用时展示真正生效的 EQ 控件
+                                    <div class="row" style="align-items:center; justify-content:space-between; margin:12px 0 10px;"> // DTS 开关行
+                                        <div>                       // 文案块
+                                            <div style="font-size:13px; font-weight:600;">"DTS Headphone:X 空间音效"</div> // 标题
+                                            <div class="sub">"与 NGENUITY 共用同一驱动，实时生效"</div> // 说明
+                                        </div>                      // 文案结束
+                                        <button class="switch" class:on=move || dts_enabled.get() on:click=move |_| { // 开关
+                                            let next = !dts_enabled.get(); // 取反
+                                            set_dts_enabled.set(next); // 更新信号
+                                            let f = save_eq;        // 复制保存函数
+                                            f(eq_enabled.get(), eq_gains.get(), eq_preset.get(), next); // 保存
+                                        }></button>                 // 开关结束
+                                    </div>                          // DTS 开关行结束
+                                    <div class="row" style="align-items:center; justify-content:space-between; margin-bottom:12px;"> // EQ 开关行
+                                        <span style="font-size:13px; font-weight:600;">"启用 10 段均衡器"</span> // 标签
+                                        <button class="switch" class:on=move || eq_enabled.get() on:click=move |_| { // 开关
+                                            let next = !eq_enabled.get(); // 取反
+                                            set_eq_enabled.set(next); // 更新信号
+                                            let f = save_eq;        // 复制保存函数
+                                            f(next, eq_gains.get(), eq_preset.get(), dts_enabled.get()); // 保存
+                                        }></button>                 // 开关结束
+                                    </div>                          // EQ 开关行结束
+                                    <div class="eq-presets">        // 预设芯片
+                                        {PRESETS.iter().map(|name| { // 遍历预设
+                                            let nm = *name;         // 复制静态字符串
+                                            let active = move || eq_preset.get() == nm; // 是否选中
+                                            view! {                 // 预设按钮
+                                                <button class="chip" class:active=active on:click=move |_| { // 点击
+                                                    let gains: Vec<f32> = match nm { // 预设增益（与服务端 eq.rs 一致）
+                                                        "低音增强" => vec![6.0, 5.0, 4.0, 2.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0], // 低音
+                                                        "人声清晰" => vec![-2.0, -1.0, 0.0, 2.0, 3.0, 4.0, 2.0, 0.0, -1.0, -1.0], // 人声
+                                                        "竞技定位" => vec![-2.0, -1.0, 0.0, 1.0, 1.0, 2.0, 3.0, 3.0, 2.0, 1.0], // 竞技
+                                                        "Harman 校正" => vec![4.0, 3.0, 2.0, 0.0, -1.0, -1.0, 0.0, 1.0, 2.0, 1.0], // Harman
+                                                        _ => vec![0.0; 10], // 平直
+                                                    };              // 匹配结束
+                                                    set_eq_gains.set(gains.clone()); // 同步滑块
+                                                    set_eq_preset.set(nm.to_string()); // 同步预设名
+                                                    let f = save_eq; // 保存函数
+                                                    f(eq_enabled.get(), gains, nm.to_string(), dts_enabled.get()); // 写入 DTS APO
+                                                }>{nm}</button>     // 按钮文案
+                                            }                       // 视图结束
+                                        }).collect_view()}          // 预设结束
+                                    </div>                          // 预设芯片结束
+                                    <svg class="eq-curve" viewBox="0 0 360 110" preserveAspectRatio="none"> // 频响曲线
+                                        <line x1="8" y1="55" x2="352" y2="55" stroke="#3a404c" stroke-width="1" stroke-dasharray="4 4" /> // 0dB 中线
+                                        <polyline points=move || eq_curve_points(&eq_gains.get()) fill="none" stroke="var(--green)" stroke-width="2.2" stroke-linejoin="round" /> // 曲线
+                                    </svg>                          // 曲线结束
+                                    <div style="margin-top:12px;">  // 滑块列表
+                                        {[31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000].into_iter().enumerate().map(|(i, freq)| { // 10 段
+                                            view! {                 // 单段
+                                                <div class="eq-row"> // 行
+                                                    <span class="freq">{if freq >= 1000 { format!("{}k", freq / 1000) } else { format!("{freq}") }}</span> // 频率标签
+                                                    <input type="range" min="-12" max="12" step="1" // 增益滑块（DTS GEQ 为整数 dB）
+                                                        prop:value=move || eq_gains.get().get(i).copied().unwrap_or(0.0).to_string() // 当前值
+                                                        on:input=move |ev| { // 拖动中更新曲线
+                                                            let v = event_target_value(&ev).parse().unwrap_or(0.0); // 解析
+                                                            set_eq_gains.update(|g| { if let Some(slot) = g.get_mut(i) { *slot = v; } }); // 更新
+                                                            set_eq_preset.set("自定义".to_string()); // 标记为自定义
+                                                        }           // on:input 结束
+                                                        on:change=move |_| { // 松开时写入 DTS APO
+                                                            let f = save_eq; // 保存函数
+                                                            f(eq_enabled.get(), eq_gains.get(), eq_preset.get(), dts_enabled.get()); // 保存
+                                                        }           // on:change 结束
+                                                    />              // 滑块结束
+                                                    <span class="gain">{move || format!("{:+.0}dB", eq_gains.get().get(i).copied().unwrap_or(0.0))}</span> // 数值
+                                                </div>              // 行结束
+                                            }                       // 视图结束
+                                        }).collect_view()}          // 10 段结束
+                                    </div>                          // 滑块列表结束
+                                </Show>                             // EQ 控件结束
                             }                                       // 视图结束
-                        }}                                          // DTS 状态结束
+                        }}                                          // 状态渲染结束
                     </Card>                                         // 音频卡片结束
                 </Show>                                             // 音频页结束
                 <Show when=move || tab.get() == 3 fallback=|| ()>   // 设置页
@@ -516,10 +486,7 @@ fn App() -> impl IntoView {                                         // 组件函
                             prop:value=move || low_batt.get().to_string() // 当前值
                             on:input=move |ev| set_low_batt.set(event_target_value(&ev).parse().unwrap_or(20)) // 拖动实时显示
                             on:change=move |_| {                    // 松开即保存，无需点应用
-                                let s = settings.get().unwrap_or(SettingsDto { // 兜底设置
-                                    low_battery_alert_percent: 20,  // 默认值
-                                });                                 // 兜底结束
-                                let dto = SettingsDto { low_battery_alert_percent: low_batt.get(), ..s }; // 更新阈值
+                                let dto = SettingsDto { low_battery_alert_percent: low_batt.get() }; // 更新阈值
                                 let f = save_settings;              // 保存函数
                                 f(dto, "低电量提醒阈值已保存");       // 执行保存
                             }                                       // 保存结束
@@ -530,7 +497,7 @@ fn App() -> impl IntoView {                                         // 组件函
                     <Card title="关于与诊断" hint="System">           // 诊断卡片
                         <div class="sub">"协议：HyperX 0xFF43/0x0202 · Report ID 0x21 · 31B Interrupt"</div> // 协议摘要
                         <div class="sub" style="margin-top:6px;">"接收器：USB 03F0:098D（Cloud Alpha Wireless，不含 Alpha 2）"</div> // 硬件摘要
-                        <div class="sub" style="margin-top:6px;">"配置：%APPDATA%\\HyperXAlpha\\config.json · DTS 模式 EQ 存于 DTS APO4，独立模式仅存本地"</div> // 配置路径
+                        <div class="sub" style="margin-top:6px;">"配置：%APPDATA%\\HyperXAlpha\\config.json · EQ/DTS 存于 NGENUITY DTS APO4，无驱动时自动降级并禁用 EQ"</div> // 配置路径
                         <div class="sub" style="margin-top:6px;">"开机启动统一由 WinHub 管理，本程序不写入 HKCU Run 自启项"</div> // 自启说明
                         <div class="sub" style="margin-top:6px;">"日志：%APPDATA%\\HyperXAlpha\\winhyperx.log"</div> // 日志路径
                     </Card>                                         // 诊断卡片结束

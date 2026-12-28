@@ -13,7 +13,7 @@ use axum::{                                                         // Axum HTTP
     Json, Router,                                                   // JSON 提取器与路由器
 };
 use clap::Parser;                                                   // 命令行解析
-use hyperx_api_types::{ApiResult, AudioModeRequest, Empty, EqDto, HeadsetRequest, SettingsDto, StatusDto}; // 共享 DTO
+use hyperx_api_types::{ApiResult, Empty, EqDto, HeadsetRequest, SettingsDto, StatusDto}; // 共享 DTO
 use hyperx_core::config::{Config, EQ_BANDS};                        // 配置类型
 use hyperx_core::controller::{HeadsetSnapshot, HyperXController};   // 耳机高层控制器
 use hyperx_core::protocol::SleepTimer;                              // 定时器枚举
@@ -45,9 +45,9 @@ struct Args {                                                       // 参数结
     /// 提权子命令：给当前用户授予 DTS APO 注册表键写权限                 // 由 elevate_grant 启动
     #[arg(long)]
     grant_dts_acl: bool,                                            // DTS APO 一次性授权
-    /// 强制独立模式：不依赖 NGENUITY / DTS APO4 驱动运行                 // 仅使用标准 HID + 本地 EQ 配置
-    #[arg(long, alias = "no-dts")]
-    standalone: bool,                                               // 独立模式开关
+    /// 强制跳过 DTS APO4（仅诊断用；正常启动自动检测，无驱动自动降级）     // 不写入配置、UI 不提供开关
+    #[arg(long, alias = "no-dts", hide = true)]
+    standalone: bool,                                               // 诊断用强制降级开关
 }                                                                   // 结构体结束
 
 /// 控制器枚举：统一真机与模拟两种实现。                                   // 与 WinRazer 的 Controller 枚举同构
@@ -108,7 +108,7 @@ pub struct AppState {                                               // 状态结
     pub config: Mutex<Config>,                                      // 全局配置
     pub write_lock: Mutex<()>,                                      // 串行化用户写入与监听刷新
     pub simulated: bool,                                            // 是否模拟模式
-    pub standalone_cli: bool,                                       // 命令行是否强制独立模式（配置可动态切换）
+    pub standalone_cli: bool,                                       // 命令行诊断标记：强制跳过 DTS APO4
 }                                                                   // 结构体结束
 
 impl AppState {                                                     // 状态辅助
@@ -215,8 +215,8 @@ fn main() {                                                         // 入口
     }                                                               // 作用域结束
     // 开机启动统一由 WinHub 管理：清理旧版本程序遗留的 HKCU Run 自启项       // 不影响 WinHub 的自启设置
     startup::clear_legacy();                                        // 幂等删除 WinHyperX 自启项
-    // 独立模式下完全不读取 NGENUITY / DTS APO4；否则反向同步真源到界面配置     // 无 DTS APO 时自动降级独立模式，核心 HID 功能不受影响
-    let dts = if state.standalone_cli || config.audio_standalone {  // 是否强制独立模式
+    // 自动检测 DTS APO4：命中则反向同步真源到界面配置；缺失则自动降级（仅 HID 功能） // 用户无需手动切换模式，避免 EQ 假开关
+    let dts = if state.standalone_cli {                             // 命令行诊断是否强制跳过 APO
         log::info!("Audio backend: standalone (NGENUITY/DTS APO4 not used)"); // 记录模式
         eq::DtsState::default()                                     // 空 DTS 状态
     } else {
@@ -233,7 +233,7 @@ fn main() {                                                         // 入口
         cfg.eq.enabled = dts.eq_enabled;                            // 同步 EQ 开关
         cfg.eq.gains_db = dts.gains_db.clone();                     // 同步 10 段增益
         if cfg.eq.gains_db.len() != EQ_BANDS { cfg.eq.gains_db.resize(EQ_BANDS, 0.0); } // 补齐段数
-        cfg.eq.preset = if dts.gains_db.iter().all(|g| *g == 0.0) { "平直".into() } else { "自定义".into() }; // 预设推断
+        cfg.eq.preset = preset_name(&dts.gains_db).to_string();      // 按真源增益反推预设名，保留高亮
         drop(cfg);                                                  // 释放
         state.persist();                                            // 落盘
     }                                                               // 判断结束
@@ -278,6 +278,24 @@ fn main() {                                                         // 入口
     log::info!("WinHyperX exited");                                 // 退出日志
 }                                                                   // main 结束
 
+/// 按 10 段增益反推预设名；与前端 PRESETS 保持一致，未命中则「自定义」。      // 启动同步真源时避免把已保存预设覆盖成「自定义」
+fn preset_name(gains: &[f32]) -> &'static str {                      // 预设匹配
+    const PRESETS: [(&str, [f32; EQ_BANDS]); 5] = [                  // 预设表
+        ("平直", [0.0; EQ_BANDS]),                                  // 平直
+        ("低音增强", [6.0, 5.0, 4.0, 2.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0]), // 低音
+        ("人声清晰", [-2.0, -1.0, 0.0, 2.0, 3.0, 4.0, 2.0, 0.0, -1.0, -1.0]), // 人声
+        ("竞技定位", [-2.0, -1.0, 0.0, 1.0, 1.0, 2.0, 3.0, 3.0, 2.0, 1.0]), // 竞技
+        ("Harman 校正", [4.0, 3.0, 2.0, 0.0, -1.0, -1.0, 0.0, 1.0, 2.0, 1.0]), // Harman
+    ];                                                              // 表结束
+    if gains.len() != EQ_BANDS { return "自定义"; }                  // 段数不符
+    for (name, values) in &PRESETS {                                // 逐个比对
+        if gains.iter().zip(values.iter()).all(|(a, b)| (a - b).abs() < 0.01) { // 精确匹配
+            return name;                                            // 返回预设名
+        }                                                           // 判断结束
+    }                                                               // 循环结束
+    "自定义"                                                         // 未命中
+}                                                                   // preset_name 结束
+
 /// 构造 Axum 路由表。                                                  // 包含状态、设置、耳机控制、EQ 与内嵌静态资源
 fn build_router(state: Arc<AppState>) -> Router {                    // 路由构造
     Router::new()                                                   // 空路由
@@ -286,7 +304,6 @@ fn build_router(state: Arc<AppState>) -> Router {                    // 路由�
         .route("/api/headset", post(api_headset))                   // 耳机端硬件设置
         .route("/api/eq", get(api_get_eq).put(api_put_eq))          // EQ 设置
         .route("/api/eq/configure", post(api_configure_eq))         // 首次提权配置 APO
-        .route("/api/audio-mode", post(api_set_audio_mode))         // 切换独立模式 / NGENUITY DTS 模式
         .route("/api/refresh", post(api_refresh))                   // 立即刷新状态
         .route("/api/sim/battery", post(api_sim_battery))           // 模拟电量（仅模拟模式）
         .fallback(embedded::serve_asset)                            // 其余路径走内嵌静态资源
@@ -374,26 +391,25 @@ async fn api_get_eq(State(state): State<Arc<AppState>>) -> Json<EqDto> { // 处�
     Json(build_eq_dto(&state))                                      // 由后端模式构造
 }                                                                   // api_get_eq 结束
 
-/// 构造 EQ DTO：DTS APO4 可用且未强制独立时以真源为准；否则回退本地配置（不依赖 NGENUITY）。 // GET 与 PUT 响应共用
+/// 构造 EQ DTO：始终以 DTS APO4 真源为准；无驱动时明确标记 EQ 不可用，不再给假开关。 // GET 与 PUT 响应共用
 fn build_eq_dto(state: &AppState) -> EqDto {                         // 辅助函数
     let cfg = state.config.lock().unwrap();                         // 读取配置
-    let forced = state.standalone_cli || cfg.audio_standalone;      // 是否强制独立模式
-    let dts = if forced { eq::DtsState::default() } else { eq::read_state() }; // 独立模式完全不触碰 DTS APO
-    let standalone = forced || !dts.available;                      // 强制或未安装 DTS APO 均为独立模式
+    let dts = if state.standalone_cli { eq::DtsState::default() } else { eq::read_state() }; // 诊断标记时跳过 APO
+    let standalone = state.standalone_cli || !dts.available;        // 未装 DTS APO 时自动降级独立模式
     EqDto {                                                         // 构造 DTO
-        enabled: if standalone { cfg.eq.enabled } else { dts.eq_enabled }, // EQ 开关
+        enabled: if standalone { false } else { dts.eq_enabled },   // EQ 开关（无驱动恒为关）
         preamp_db: cfg.eq.preamp_db,                                // 兼容字段（DTS APO 不使用）
-        gains_db: if standalone { cfg.eq.normalized_gains() } else { dts.gains_db.clone() }, // 10 段增益
-        preset: cfg.eq.preset.clone(),                              // 预设名
+        gains_db: if standalone { vec![0.0; EQ_BANDS] } else { dts.gains_db.clone() }, // 10 段增益
+        preset: if standalone { String::new() } else { cfg.eq.preset.clone() }, // 预设名（无驱动为空）
         dts_enabled: if standalone { false } else { dts.dts_enabled }, // 独立模式无 DTS Headphone:X
-        dts_available: if forced { false } else { dts.available },  // DTS APO 是否存在
-        dts_authorized: if forced { false } else { dts.authorized }, // 是否已授权写权限
+        dts_available: dts.available,                               // DTS APO 是否存在
+        dts_authorized: dts.authorized,                             // 是否已授权写权限
         operating_mode: if standalone { "standalone".into() } else { dts.operating_mode }, // 当前运行模式
-        standalone,                                                 // 独立模式标记
+        standalone,                                                 // 自动降级标记
     }                                                               // 返回
 }                                                                   // build_eq_dto 结束
 
-/// PUT /api/eq                                                       // DTS 模式写 APO4 真源；独立模式仅保存本地 EQ 参数
+/// PUT /api/eq                                                       // 直写 DTS APO4 真源并即时生效；无驱动时拒绝（不写本地假配置）
 async fn api_put_eq(                                                // 处理器
     State(state): State<Arc<AppState>>,                             // 共享状态
     Json(dto): Json<EqDto>,                                         // 请求体
@@ -401,47 +417,32 @@ async fn api_put_eq(                                                // 处理器
     let gains: Vec<f32> = dto.gains_db.into_iter().take(EQ_BANDS).map(|g| g.clamp(-12.0, 12.0)).collect(); // 限幅
     let mut gains = gains;                                          // 可变长度
     gains.resize(EQ_BANDS, 0.0);                                    // 补齐 10 段
-    let forced = state.standalone_cli || state.config.lock().unwrap().audio_standalone; // 强制独立
-    let dts_available = !forced && eq::read_state().available;      // 是否命中 DTS APO 真源
-    if dts_available {                                              // 系统级 DTS APO 模式
-        let patch = eq::DtsPatch {                                  // 构造写入补丁
-            eq_enabled: Some(dto.enabled),                          // EQ 开关
-            gains_db: Some(gains.clone()),                          // 10 段增益
-            dts_enabled: Some(dto.dts_enabled),                     // DTS 空间音效
-        };                                                          // 补丁结束
-        if let Err(e) = eq::apply(&patch) {                         // 写 DTS APO 真源
-            return Json(ApiResult::err(format!("应用 DTS 音频设置失败: {e}"))); // 返回错误
-        }                                                           // 判断结束
-    }                                                               // DTS 模式结束
+    if state.standalone_cli || !eq::read_state().available {        // 未检测到 DTS APO4 真源
+        return Json(ApiResult::err("未检测到 NGENUITY DTS APO4 驱动，均衡器不可用（耳机 HID 控制仍正常）")); // 明确拒绝，避免假生效
+    }                                                               // 判断结束
+    let patch = eq::DtsPatch {                                      // 构造写入补丁
+        eq_enabled: Some(dto.enabled),                              // EQ 开关
+        gains_db: Some(gains.clone()),                              // 10 段增益
+        dts_enabled: Some(dto.dts_enabled),                         // DTS 空间音效
+    };                                                              // 补丁结束
+    if let Err(e) = eq::apply(&patch) {                             // 写 DTS APO 真源
+        return Json(ApiResult::err(format!("应用 DTS 音频设置失败: {e}"))); // 返回错误
+    }                                                               // 判断结束
     {                                                               // 作用域
         let mut cfg = state.config.lock().unwrap();                 // 配置写锁
         cfg.eq.enabled = dto.enabled;                               // 同步 EQ 开关
         cfg.eq.gains_db = gains;                                    // 同步增益
         cfg.eq.preset = dto.preset;                                 // 同步预设名
         drop(cfg);                                                  // 释放
-        state.persist();                                            // 落盘
+        state.persist();                                            // 落盘（同时清理旧版 audio_standalone 字段）
     }                                                               // 释放锁
     Json(ApiResult::ok(build_eq_dto(&state)))                       // 返回最新 EQ
 }                                                                   // api_put_eq 结束
 
-/// POST /api/audio-mode                                              // 切换独立模式 / NGENUITY DTS 模式
-async fn api_set_audio_mode(                                        // 处理器
-    State(state): State<Arc<AppState>>,                             // 共享状态
-    Json(req): Json<AudioModeRequest>,                              // 请求体
-) -> Json<ApiResult<EqDto>> {                                       // 返回最新 EQ
-    {                                                               // 作用域
-        let mut cfg = state.config.lock().unwrap();                 // 配置写锁
-        cfg.audio_standalone = req.standalone;                      // 持久化模式选择
-        drop(cfg);                                                  // 释放
-        state.persist();                                            // 落盘
-    }                                                               // 释放锁
-    Json(ApiResult::ok(build_eq_dto(&state)))                       // 返回切换后的 EQ 状态
-}                                                                   // api_set_audio_mode 结束
-
 /// POST /api/eq/configure                                            // 一次性授予当前用户对 DTS APO 键的写权限
 async fn api_configure_eq(State(state): State<Arc<AppState>>) -> Json<ApiResult<Empty>> { // 处理器
-    if state.standalone_cli || state.config.lock().unwrap().audio_standalone || !eq::read_state().available { // 独立模式无需授权
-        return Json(ApiResult::err("独立模式无需 NGENUITY / DTS 驱动授权")); // 返回提示
+    if state.standalone_cli || !eq::read_state().available {        // 未检测到 DTS APO
+        return Json(ApiResult::err("未检测到 NGENUITY / DTS 驱动，无需授权")); // 返回提示
     }                                                               // 判断结束
     match eq::grant_access() {                                      // 先尝试直接授权（已具备写权限则成功）
         Ok(()) => Json(ApiResult::ok(Empty {})),                    // 直接成功

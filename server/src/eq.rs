@@ -281,8 +281,14 @@ pub fn apply(patch: &DtsPatch) -> Result<DtsState, String> {        // 写入函
         }                                                           // 判断结束
         if changed {                                                // 有实际变化才写
             write_binary(k, &mode_value, &build_block(&entries))?;  // 写回参数块
-            let state = read_state();                               // 读取总开关状态
-            refresh_apo(k, state.apo_enabled || patch.dts_enabled == Some(true))?; // 触发 APO 重载
+            // 确保 APO 总处理已开启：否则 EQ/DTS 参数写入注册表也不会进入音频链
+            if let Some(g) = read_binary(k, "DtsApoGlobal") {       // 读取全局块
+                let mut global = parse_block(&g);                   // 解析
+                if set_value(&mut global, "APO4-Process Enable", "1") { // 总开关原本关闭
+                    write_binary(k, "DtsApoGlobal", &build_block(&global))?; // 开启总处理
+                }                                                   // 判断结束
+            }                                                       // 读取结束
+            refresh_apo(k, true)?;                                  // 0→1 触发 APO 立即重载
         }                                                           // 判断结束
         Ok(())                                                      // 成功
     })();                                                           // 执行结束
