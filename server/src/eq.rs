@@ -4,7 +4,7 @@
 
 use crate::dts_com;                                                 // DTS APO4 官方 COM 实时控制通道
 use std::sync::atomic::{AtomicBool, Ordering};                      // 后台补发线程去重
-use std::sync::Mutex;                                               // 待补发期望值保护
+use std::sync::{Arc, Mutex};                                        // 待补发期望值保护与退出标志
 use std::thread;                                                    // 后台补发线程
 use std::time::Duration;                                            // 补发退避间隔
 use hyperx_core::config::{EQ_BANDS, EQ_FREQS};                     // 10 段频段数与展示频率表
@@ -38,8 +38,9 @@ struct DesiredAudio {                                               // 期望状
 }                                                                   // 结构结束
 static DESIRED: Mutex<Option<DesiredAudio>> = Mutex::new(None);     // 全局期望值
 static RETRY_ACTIVE: AtomicBool = AtomicBool::new(false);           // 后台补发线程运行标记
-/// 最近一次成功下发的期望状态与时刻：用于检测 NGENUITY/DTS 服务回写漂移并自动纠正。 // 防止 EQ 被第三方静默重置
-static LAST_APPLIED: Mutex<Option<(std::time::Instant, dts_com::AudioApplySpec)>> = Mutex::new(None); // 漂移守卫
+/// 用户真实意图（仅由 config.json 启动时或用户 PUT 更新）：漂移守卫唯一基准。 // 恢复过程绝不改写它，避免旧值回潮
+static INTENT: Mutex<Option<(std::time::Instant, dts_com::AudioApplySpec)>> = Mutex::new(None); // 用户意图
+static DRIFT_RECOVERING: AtomicBool = AtomicBool::new(false);       // 防止 GET 与后台看门狗并发恢复
 
 /// DTS 参数块中的单条「名称=值」记录。                                     // 真机所有条目均为 kind=6（ASCII 字符串）
 #[derive(Clone, Debug, PartialEq)]
@@ -430,32 +431,70 @@ pub fn apply(patch: &DtsPatch) -> Result<DtsState, String> {        // 写入函
             schedule_com_sync(spec.clone(), false);                 // 启动后台补发
         }                                                           // 失败分支结束
     }                                                               // match 结束
-    *LAST_APPLIED.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), spec)); // 记录已应用期望值
+    // 仅记录已应用值，不改写 INTENT：用户意图只能由 config.json 或用户 PUT 设定
+    let _ = spec;                                                   // 保留统计语义，实际基准见 INTENT
     Ok(read_state())                                                // 返回最新注册表状态
 }                                                                   // apply 结束
 
 /// 漂移守卫：若 NGENUITY 或 DTS 服务回写覆盖了我们的 EQ/DTS，自动按最近一次期望值恢复。 // 由 GET /api/eq 低频调用
 pub fn ensure_applied() {                                           // 守卫函数
-    let snapshot = {                                                // 取出最近一次已应用期望值
-        let guard = LAST_APPLIED.lock().unwrap_or_else(|e| e.into_inner()); // 加锁
+    if DRIFT_RECOVERING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return;                                                     // 已有恢复在进行，避免并发竞争
+    }                                                               // 去重结束
+    let result = ensure_applied_inner();                            // 执行实际校验与恢复
+    DRIFT_RECOVERING.store(false, Ordering::Release);               // 释放恢复标记
+    if let Err(e) = result { log::warn!("漂移守卫检查失败: {e}"); } // 仅记录，不影响前台操作
+}                                                                   // ensure_applied 结束
+
+/// 漂移守卫内部实现（调用方已持有去重标记）。                          // 返回注册表/恢复错误
+fn ensure_applied_inner() -> Result<(), String> {                   // 内部函数
+    let snapshot = {                                                // 取出用户真实意图
+        let guard = INTENT.lock().unwrap_or_else(|e| e.into_inner()); // 加锁
         guard.as_ref().map(|(t, s)| (t.elapsed(), s.clone()))       // 克隆快照与经过时长
     };                                                              // 释放锁
-    let Some((elapsed, spec)) = snapshot else { return; };          // 尚无下发记录
-    if elapsed < Duration::from_secs(2) { return; }                 // 避免与刚完成的下发重复竞争
+    let Some((elapsed, spec)) = snapshot else { return Ok(()); };   // 尚无下发记录
+    if elapsed < Duration::from_secs(2) { return Ok(()); }          // 避免与刚完成的下发重复竞争
     let curr = read_state();                                        // 读取当前真源
     let same = curr.eq_enabled == spec.eq_enabled                   // EQ 开关一致
         && curr.dts_enabled == spec.dts_enabled                     // DTS 模式一致
         && curr.gains_db.len() == spec.gains_db.len()               // 段数一致
         && curr.gains_db.iter().zip(spec.gains_db.iter()).all(|(a, b)| (a - b).abs() < 0.05); // 10 段增益一致
-    if same { return; }                                             // 未被覆盖则直接返回
+    if same { return Ok(()); }                                      // 未被覆盖则直接返回
     log::info!("检测到 DTS EQ/DTS 状态漂移，自动按 WinHyperX 设定恢复"); // 日志
     let patch = DtsPatch {                                          // 构造恢复补丁
         eq_enabled: Some(spec.eq_enabled),                          // EQ 开关
         gains_db: Some(spec.gains_db),                              // 10 段增益
         dts_enabled: Some(spec.dts_enabled),                        // DTS 开关
     };                                                              // 补丁结束
-    if let Err(e) = apply(&patch) { log::warn!("漂移恢复失败: {e}"); } // 静默恢复，不弹错误
-}                                                                   // ensure_applied 结束
+    apply(&patch).map(|_| ())                                       // 静默恢复，不弹错误
+}                                                                   // ensure_applied_inner 结束
+
+/// 启动时把 config.json 中的用户意图登记为漂移守卫基准。              // 防止启动阶段被 NGENUITY 回放覆盖
+pub fn seed_last_applied(eq_enabled: bool, gains_db: Vec<f32>, dts_enabled: bool, endpoint_guid: String) {
+    let spec = dts_com::AudioApplySpec {                            // 完整 NGENUITY 同源下发请求
+        endpoint_guid,                                              // 音频端点 GUID
+        eq_enabled,                                                 // EQ 开关
+        gains_db,                                                   // 10 段 dB
+        dts_enabled,                                                // DTS:X 开关
+    };                                                              // 请求结束
+    *INTENT.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), spec)); // 写入用户意图
+}                                                                   // seed_last_applied 结束
+
+/// 用户 PUT 成功后登记新意图（漂移守卫据此检测并恢复）。              // 与 apply() 下发记录彻底分离
+pub fn set_intent(eq_enabled: bool, gains_db: Vec<f32>, dts_enabled: bool, endpoint_guid: String) {
+    seed_last_applied(eq_enabled, gains_db, dts_enabled, endpoint_guid); // 复用写入逻辑
+}                                                                   // set_intent 结束
+
+/// 后台每 2 秒校验 DTS 真源，托盘模式（UI 不轮询）也能防 NGENUITY 回写。 // 空闲时仅读注册表，开销极低
+pub fn spawn_drift_watchdog(shutdown: Arc<AtomicBool>) {            // 启动看门狗
+    thread::spawn(move || {                                         // 独立后台线程
+        while !shutdown.load(Ordering::Relaxed) {                   // 未退出时循环
+            thread::sleep(Duration::from_secs(2));                  // 2 秒间隔
+            if shutdown.load(Ordering::Relaxed) { break; }          // 退出时立即停止
+            ensure_applied();                                       // 有漂移才写 COM，无漂移仅读注册表
+        }                                                           // 循环结束
+    });                                                             // 线程结束
+}                                                                   // spawn_drift_watchdog 结束
 
 /// 为当前用户授予该 DTS APO 键的读写权限（须以管理员权限调用）。                 // 一次授权后 WinHyperX 普通权限即可免 UAC 实时调 EQ/DTS
 pub fn grant_access() -> Result<(), String> {                       // 授权函数（已可写则幂等，否则补写 ACL）

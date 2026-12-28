@@ -60,6 +60,8 @@ pub struct EqSettings {                                             // EQ 配置
     pub gains_db: Vec<f32>,                                         // 10 个频段的增益
     #[serde(default = "default_preset")]                            // 缺省预设名
     pub preset: String,                                             // 当前预设名（平直/低音/人声/竞技/自定义）
+    #[serde(default)]                                               // 用户显式设定过的 DTS:X 开关；None 表示沿用驱动当前值
+    pub dts_enabled: Option<bool>,                                  // 持久化 DTS Headphone:X，防止重启或 NGENUITY 回放覆盖
 }                                                                   // 结构体结束
 
 fn default_preamp() -> f32 { -6.0 }                                 // 默认预放大 -6 dB
@@ -68,7 +70,13 @@ fn default_preset() -> String { "平直".to_string() }                // 默认�
 
 impl Default for EqSettings {                                       // 默认 EQ
     fn default() -> Self {                                          // 默认值
-        Self { enabled: false, preamp_db: default_preamp(), gains_db: default_gains(), preset: default_preset() } // 填充
+        Self {                                                      // 填充
+            enabled: false,                                         // EQ 默认关
+            preamp_db: default_preamp(),                            // 预放大
+            gains_db: default_gains(),                              // 10 段增益
+            preset: default_preset(),                               // 预设名
+            dts_enabled: None,                                      // 首次启动沿用驱动当前 DTS 状态
+        }                                                           // 返回
     }                                                               // default 结束
 }                                                                   // impl 结束
 

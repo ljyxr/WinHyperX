@@ -216,13 +216,30 @@ fn main() {                                                         // 入口
     }                                                               // 作用域结束
     // 开机启动统一由 WinHub 管理：清理旧版本程序遗留的 HKCU Run 自启项       // 不影响 WinHub 的自启设置
     startup::clear_legacy();                                        // 幂等删除 WinHyperX 自启项
-    // 自动检测 DTS APO4：命中则反向同步真源到界面配置；缺失则自动降级（仅 HID 功能） // 用户无需手动切换模式，避免 EQ 假开关
+    let shutdown = Arc::new(AtomicBool::new(false));                // 全局退出标志
+    // 自动检测 DTS APO4：按 config.json 中用户上次设定主动下发真源，而非被 NGENUITY 的注册表状态反向覆盖
     let dts = if state.standalone_cli {                             // 命令行诊断是否强制跳过 APO
         log::info!("Audio backend: standalone (NGENUITY/DTS APO4 not used)"); // 记录模式
         eq::DtsState::default()                                     // 空 DTS 状态
     } else {
         eq::migrate_legacy_gains();                                 // 启动时把旧 1 dB 刻度一次性迁移为 DTS 真实的 0.1 dB
-        if let Err(e) = eq::apply(&eq::DtsPatch::default()) {       // 按 NGENUITY 时序激活 APO 绑定/OpMode（不依赖 NGENUITY 常驻）
+        let probe = eq::read_state();                               // 先探测 APO 是否可用与当前 DTS 模式
+        let (want_eq, want_gains, want_dts, has_intent) = {         // 取出用户上次在 WinHyperX 中的设定
+            let cfg = state.config.lock().unwrap();                 // 配置读锁
+            let gains = cfg.eq.normalized_gains();                  // 归一化 10 段
+            let has_intent = cfg.eq.dts_enabled.is_some();          // 是否已经由用户显式设定过
+            (cfg.eq.enabled, gains, cfg.eq.dts_enabled.unwrap_or(probe.dts_enabled), has_intent) // 目标值
+        };                                                          // 释放锁
+        if has_intent {                                             // 已有用户设定：主动恢复到 DTS APO 真源
+            let patch = eq::DtsPatch {                              // 构造完整补丁
+                eq_enabled: Some(want_eq),                          // EQ 开关
+                gains_db: Some(want_gains),                         // 10 段增益
+                dts_enabled: Some(want_dts),                        // DTS 空间音效
+            };                                                      // 补丁结束
+            if let Err(e) = eq::apply(&patch) {                     // 按 NGENUITY 时序激活并下发
+                log::warn!("DTS APO 启动恢复失败: {e}");            // 后台补发会继续尝试
+            }                                                       // 判断结束
+        } else if let Err(e) = eq::apply(&eq::DtsPatch::default()) { // 首次启动：按当前真源激活 APO 绑定/OpMode
             log::warn!("DTS APO 激活失败: {e}");                    // 记录，后续请求会自动补发
         }                                                           // 判断结束
         let dts = eq::read_state();                                 // 读取当前 DTS APO 参数
@@ -235,15 +252,24 @@ fn main() {                                                         // 入口
     };                                                              // 模式分支结束
     if dts.available {                                              // 检测到 DTS APO
         let mut cfg = state.config.lock().unwrap();                 // 配置写锁
-        cfg.eq.enabled = dts.eq_enabled;                            // 同步 EQ 开关
-        cfg.eq.gains_db = dts.gains_db.clone();                     // 同步 10 段增益
-        if cfg.eq.gains_db.len() != EQ_BANDS { cfg.eq.gains_db.resize(EQ_BANDS, 0.0); } // 补齐段数
-        cfg.eq.preset = preset_name(&dts.gains_db).to_string();      // 按真源增益反推预设名，保留高亮
+        let has_intent = cfg.eq.dts_enabled.is_some();              // 是否已有用户显式设定
+        if !has_intent {                                            // 首次启动且用户尚未操作过：以真源初始化界面与持久化意图
+            cfg.eq.enabled = dts.eq_enabled;                        // 同步 EQ 开关
+            cfg.eq.gains_db = dts.gains_db.clone();                 // 同步 10 段增益
+            if cfg.eq.gains_db.len() != EQ_BANDS { cfg.eq.gains_db.resize(EQ_BANDS, 0.0); } // 补齐段数
+            cfg.eq.preset = preset_name(&dts.gains_db).to_string(); // 按真源增益反推预设名，保留高亮
+            cfg.eq.dts_enabled = Some(dts.dts_enabled);             // 锁定首次真源为用户意图，防 NGENUITY 覆盖
+        }                                                           // 判断结束
         drop(cfg);                                                  // 释放
         state.persist();                                            // 落盘
+        let (seed_eq, seed_gains, seed_dts, seed_guid) = {           // 取最终用户意图作为漂移守卫基准
+            let cfg = state.config.lock().unwrap();                 // 配置读锁
+            (cfg.eq.enabled, cfg.eq.normalized_gains(), cfg.eq.dts_enabled.unwrap_or(dts.dts_enabled), dts.endpoint_guid.clone()) // 快照
+        };                                                          // 释放锁
+        eq::seed_last_applied(seed_eq, seed_gains, seed_dts, seed_guid); // 漂移守卫以用户意图为基准，而非 NGENUITY 的临时写入
+        eq::spawn_drift_watchdog(Arc::clone(&shutdown));            // 后台每 2s 校验真源，托盘模式也能防回写
     }                                                               // 判断结束
 
-    let shutdown = Arc::new(AtomicBool::new(false));                // 全局退出标志
     let url = format!("http://127.0.0.1:{}/", args.port);           // 本地 UI 地址
     spawn_monitor_thread(Arc::clone(&state));                       // 电量/连接监听线程
     spawn_battery_alert_thread(Arc::clone(&state), Arc::clone(&shutdown)); // 低电量 Toast 提醒线程
@@ -431,14 +457,17 @@ async fn api_put_eq(                                                // 处理器
         gains_db: Some(gains.clone()),                              // 10 段增益
         dts_enabled: Some(dto.dts_enabled),                         // DTS 空间音效
     };                                                              // 补丁结束
-    if let Err(e) = eq::apply(&patch) {                             // 写 DTS APO 真源
-        return Json(ApiResult::err(format!("应用 DTS 音频设置失败: {e}"))); // 返回错误
-    }                                                               // 判断结束
+    let applied = match eq::apply(&patch) {                         // 写 DTS APO 真源
+        Ok(st) => st,                                               // 成功：取含端点 GUID 的最新状态
+        Err(e) => return Json(ApiResult::err(format!("应用 DTS 音频设置失败: {e}"))), // 返回错误
+    };                                                              // match 结束
+    eq::set_intent(dto.enabled, gains.clone(), dto.dts_enabled, applied.endpoint_guid); // 登记用户意图供漂移守卫守护
     {                                                               // 作用域
         let mut cfg = state.config.lock().unwrap();                 // 配置写锁
         cfg.eq.enabled = dto.enabled;                               // 同步 EQ 开关
         cfg.eq.gains_db = gains;                                    // 同步增益
         cfg.eq.preset = dto.preset;                                 // 同步预设名
+        cfg.eq.dts_enabled = Some(dto.dts_enabled);                 // 持久化 DTS 空间音效意图
         drop(cfg);                                                  // 释放
         state.persist();                                            // 落盘（同时清理旧版 audio_standalone 字段）
     }                                                               // 释放锁

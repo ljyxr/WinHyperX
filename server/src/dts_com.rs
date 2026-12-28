@@ -8,7 +8,7 @@ use std::sync::Mutex;                                              // 串行化 
 use std::thread;                                                   // 控件间 10ms 节拍（NGENUITY 同源）
 use std::time::Duration;                                           // 节拍时长
 use windows::core::{BSTR, GUID};                                   // COM 字符串与 GUID
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED}; // COM 初始化
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED}; // COM 初始化（STA，与 NGENUITY C# 主线程一致）
 
 #[link(name = "ole32")]                                            // CoCreateInstance 位于 ole32.dll
 extern "system" {                                                  // 裸 COM 创建函数
@@ -207,29 +207,36 @@ unsafe fn write_mode(mode: &ComPtr, controls: &[(String, i32)]) -> Result<(), St
     let hr = f(mode.0, 0, &mut ce.0);                              // type 0 = 全量控件（含公开 EQ 控件）
     if hr < 0 { return Err(format!("DTSAPOControlEnumerator 失败: {hr:#x}")); } // 失败
     let ce2 = ce.query(&IID_CONTROL_ENUM2)?;                       // NGENUITY 显式 QI 到 v2
-    let mut last_err = String::new();                              // 记录最后一个失败项
+    let mut last_err = String::new();                              // 记录最后一个真正写入失败项
+    let mut missing_eq = 0usize;                                   // GEQ 控件未就绪计数（瞬态失败需补发）
     for (name, value) in controls {                                // 逐项写入
         let bname = BSTR::from(name.as_str());                     // 控件名 BSTR
         let mut ctrl = ComPtr(std::ptr::null_mut());               // IDTSAPOControl
         let f: unsafe extern "system" fn(*mut c_void, *const u16, *mut *mut c_void) -> i32 =
-            ce2.call(3);                                           // IDTSAPOControlEnumerator2::GetControlFromName
+            ce2.call(4);                                           // IDTSAPOControlEnumerator2::GetControlFromName（槽 4；槽 3 是继承的 Next）
         let hr = f(ce2.0, bname.as_ptr(), &mut ctrl.0);            // 查找控件
-        if hr < 0 || ctrl.0.is_null() {                            // 控件集瞬态不可用或未公开（如 Game1 的 TBHDX）
-            last_err = format!("控件 {name} 不可用（{hr:#x}）");    // 记录原因
-            continue;                                              // 继续尝试下一控件
+        if hr < 0 || ctrl.0.is_null() {                            // 控件在当前模式未公开或瞬态不可用
+            if name.contains("Eagle-GEQ") {                        // GEQ 缺失说明控件集尚未就绪
+                missing_eq += 1;                                   // 累加缺失计数
+                if missing_eq == 1 { last_err = format!("{name} GetControlFromName={hr:#x} null={}", ctrl.0.is_null()); } // 首条诊断
+            }                                                      // 判断结束
+            continue;                                              // TBHDX 仅 Game2 公开，其它模式跳过属正常
         }                                                          // 判断结束
         let f: unsafe extern "system" fn(*mut c_void, i32) -> i32 = ctrl.call(8); // Value setter
         let hr = f(ctrl.0, *value);                                // 写入控制值（实时通知 APO 并落盘）
         if hr < 0 { last_err = format!("写入 {name}={value} 失败（{hr:#x}）"); } // 记录失败
         thread::sleep(Duration::from_millis(10));                  // NGENUITY SetCurrentOperationModeControl 每次写入后 Sleep(10)
     }                                                              // 循环结束
-    if last_err.is_empty() { Ok(()) } else { Err(last_err) }       // 有失败则返回原因
+    if missing_eq > 0 {                                            // GEQ 控件整体未就绪
+        return Err(format!("GEQ 控件集尚未就绪（缺失 {missing_eq} 项；{last_err}）")); // 需后台补发
+    }                                                              // 判断结束
+    if last_err.is_empty() { Ok(()) } else { Err(last_err) }       // 有真实写入失败则返回原因
 }                                                                  // write_mode 结束
 
 /// 按 NGENUITY 完整时序在单次 COM 会话内激活并下发全部 EQ 模式与目标 OpMode。   // 入口
 pub fn apply_like_ngenuity(spec: &AudioApplySpec) -> Result<ComApplyReport, String> { // 入口
     let _guard = COM_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // 串行化所有 COM 会话
-    let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok(); // 初始化 MTA COM
+    let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok(); // 初始化 STA COM（NGENUITY 同源）
     let result = (|| -> Result<ComApplyReport, String> {            // 作用域确保释放
         let (endpoint, modes) = unsafe { connect_endpoint(&spec.endpoint_guid) }?; // 绑定端点（一次会话）
         // 按 NGENUITY ApplyEQBands: gained_int = (int)(gain_db * 100.0)，即 0.1 dB 刻度
@@ -242,17 +249,8 @@ pub fn apply_like_ngenuity(spec: &AudioApplySpec) -> Result<ComApplyReport, Stri
         controls.push(("SFX:Eagle-TBHDX Enable".into(), spec.dts_enabled as i32)); // 空间音效（部分模式不公开，逐项容错）
 
         let mut report = ComApplyReport::default();                // 统计结果
-        for (name, mode) in &modes {                               // 逐模式下发
-            match unsafe { write_mode(mode, &controls) } {         // 尝试写入该模式
-                Ok(()) => report.ok_modes += 1,                    // 成功计数
-                Err(e) => {                                        // 该模式暂不可用
-                    report.failed_modes.push(name.clone());        // 记入待补发列表
-                    if report.errors.len() < 3 { report.errors.push(format!("{name}: {e}")); } // 保留前 3 条日志
-                }                                                  // 失败分支结束
-            }                                                      // match 结束
-        }                                                          // 循环结束
-
-        // NGENUITY SetAPOEnabled：DTS 开→APO4-Game2，关→APO4-Game1，并显式 endpoint.OpMode = mode
+        // NGENUITY SetCurrentOperationMode 先于 SetSFXGEQEnabled/SetSFXGEQBands：先激活目标 OpMode，
+        // 再写控件；否则末尾切换模式会让 APO 重载旧控件值，把刚下发的 EQ 冲掉
         let target_suffix = if spec.dts_enabled { "APO4-Game2" } else { "APO4-Game1" }; // 目标模式
         if let Some((_, active)) = modes.iter().find(|(n, _)| n.contains(target_suffix)) { // 查找目标模式
             unsafe {                                               // COM vtable 调用
@@ -263,16 +261,40 @@ pub fn apply_like_ngenuity(spec: &AudioApplySpec) -> Result<ComApplyReport, Stri
                 if !same {                                         // 需要切换
                     let set: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32 =
                         endpoint.call(8);                          // set_OpMode
-                    let hr = set(endpoint.0, active.0);            // 激活目标模式（NGENUITY 关键步骤）
-                    if hr < 0 { report.errors.push(format!("set_OpMode({target_suffix}) 失败: {hr:#x}")); } // 记录失败
+                    let hr = set(endpoint.0, active.0);            // 先激活目标模式（NGENUITY 关键时序）
+                    if hr < 0 { report.errors.push(format!("set_OpMode({target_suffix}) 失败: {hr:#x}")); }
                     thread::sleep(Duration::from_millis(10));      // NGENUITY Sleep(10)
                 }                                                  // 判断结束
-                // NGENUITY SetSFXGEQEnabled / SetAPOEnabled：EQ 与空间音效均关时关闭模式级 APOEnable
-                if !spec.eq_enabled && !spec.dts_enabled {         // 全部关闭
+            }                                                      // unsafe 结束
+        }                                                          // 判断结束
+
+        // NGENUITY SetCurrentOperationModeControl 只对当前激活模式写控件；
+        // 对非活动模式批量写会扰乱 DTS 服务的活动控件集，导致 EQ 听感失效
+        if let Some((name, mode)) = modes.iter().find(|(n, _)| n.contains(target_suffix)) {
+            let mut last = String::new();                          // 最后一次错误
+            let mut ok = false;                                    // 当前模式是否成功
+            for attempt in 0..4 {                                  // InitializeSystem 后控件集可能异步加载，短退避重试
+                match unsafe { write_mode(mode, &controls) } {     // 写入活动模式
+                    Ok(()) => { ok = true; break; }                // 成功即退出重试
+                    Err(e) => { last = e; }                        // 记录错误
+                }                                                  // match 结束
+                if attempt < 3 { thread::sleep(Duration::from_millis(120)); } // 等待 DTS 服务完成控件集加载
+            }                                                      // 重试结束
+            if ok { report.ok_modes += 1; }                        // 成功计数
+            else {                                                 // 当前模式暂不可用
+                report.failed_modes.push(name.clone());            // 记入待补发列表
+                if report.errors.len() < 3 { report.errors.push(format!("{name}: {last}")); } // 保留前 3 条日志
+            }                                                      // 失败分支结束
+        }                                                          // 判断结束
+
+        // NGENUITY SetSFXGEQEnabled / SetAPOEnabled：EQ 与空间音效均关时关闭模式级 APOEnable
+        if !spec.eq_enabled && !spec.dts_enabled {                 // 全部关闭
+            if let Some((_, active)) = modes.iter().find(|(n, _)| n.contains(target_suffix)) {
+                unsafe {                                           // COM vtable 调用
                     let f: unsafe extern "system" fn(*mut c_void, i32) -> i32 = active.call(7); // APOEnable setter
                     let _ = f(active.0, 0);                        // 关闭 APO（与 NGENUITY 一致）
-                }                                                  // 判断结束
-            }                                                      // unsafe 结束
+                }                                                  // unsafe 结束
+            }                                                      // 判断结束
         }                                                          // 判断结束
         Ok(report)                                                 // 返回统计
     })();                                                          // 执行结束
