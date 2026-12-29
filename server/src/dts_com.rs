@@ -4,11 +4,15 @@
 // InitializeSystem("") + GetEndpointFromDevice(GUID) + 关闭自动内容模式 +   // 显式 set_OpMode + 每个控件写入后 Sleep(10ms)
 
 use std::ffi::c_void;                                              // COM 裸接口指针
-use std::sync::{mpsc, OnceLock};                                   // 常驻 COM 工作线程通道与一次性初始化
+use std::sync::{mpsc, Mutex, OnceLock};                            // 常驻 COM 工作线程通道与一次性初始化
 use std::thread;                                                   // 控件间 10ms 节拍（NGENUITY 同源）
 use std::time::Duration;                                           // 节拍时长
 use windows::core::{BSTR, GUID};                                   // COM 字符串与 GUID
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED}; // COM 初始化（STA，与 NGENUITY C# 主线程一致）
+use windows::Win32::System::Services::{                            // DTS 服务进程标识：服务重启后需重新激活 APO 链
+    OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, CloseServiceHandle,
+    SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_STATUS_PROCESS,
+};
 
 #[link(name = "ole32")]                                            // CoCreateInstance 位于 ole32.dll
 extern "system" {                                                  // 裸 COM 创建函数
@@ -48,6 +52,46 @@ pub const EQ_MODES: &[&str] = &[                                   // 模式表
 /// 常驻 COM 工作线程发送端：与 NGENUITY 的 `_dtsApo`/`_endpoint1` 一样只初始化一次，
 /// 每次调 EQ 复用同一 STA 连接，避免反复 InitializeSystem 触发 DTS 服务旧缓存异步回写。
 static WORKER_TX: OnceLock<mpsc::Sender<(AudioApplySpec, mpsc::Sender<Result<ComApplyReport, String>>)>> = OnceLock::new(); // 常驻通道
+/// 已完成 APOEnable 0→1 重载的 (DTS 服务 PID, 端点 GUID)。                    // 服务未重启时复用已装载的 APO 链，拖滑块不再产生 0.9s 卡顿与爆音
+static APO_ACTIVATED: OnceLock<Mutex<Option<(u32, String)>>> = OnceLock::new(); // 激活记录
+
+/// 查询 DtsHPXV2Apo4Service 当前进程 PID（用于识别服务重启）。                 // 读取失败返回 0，此时每次下发都做一次安全重载
+fn dts_service_pid() -> u32 {                                       // 查询函数
+    unsafe {                                                        // Win32 服务 API
+        let Ok(mgr) = OpenSCManagerW(None, None, SC_MANAGER_CONNECT) else { return 0; }; // 连接服务管理器
+        let Ok(svc) = OpenServiceW(mgr, windows::core::w!("DtsHPXV2Apo4Service"), SERVICE_QUERY_STATUS) else { // 打开 DTS 服务
+            let _ = CloseServiceHandle(mgr);                         // 关闭管理器句柄
+            return 0;                                                // 服务不存在
+        };                                                          // 打开结束
+        let mut buf = [0u8; std::mem::size_of::<SERVICE_STATUS_PROCESS>()]; // 状态缓冲区
+        let mut needed = 0u32;                                      // 需要的字节数
+        let pid = if QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, Some(&mut buf), &mut needed).is_ok()
+            && buf.len() >= std::mem::size_of::<SERVICE_STATUS_PROCESS>() { // 查询成功
+            let status = &*(buf.as_ptr() as *const SERVICE_STATUS_PROCESS); // 按结构体解析
+            status.dwProcessId                                       // 返回服务进程 PID
+        } else { 0 };                                               // 查询失败
+        let _ = CloseServiceHandle(svc);                            // 关闭服务句柄
+        let _ = CloseServiceHandle(mgr);                            // 关闭管理器句柄
+        pid                                                         // 返回 PID
+    }                                                               // unsafe 结束
+}                                                                   // 查询函数结束
+
+/// 当前 DTS 服务实例是否尚未完成 APOEnable 0→1 重载。                        // 冷启动/服务重启后第一次下发必须为 true
+fn apo_needs_reload(service_pid: u32, endpoint_guid: &str) -> bool { // 判断函数
+    let slot = APO_ACTIVATED.get_or_init(|| Mutex::new(None));      // 取激活记录
+    let guard = slot.lock().unwrap_or_else(|e| e.into_inner());     // 加锁
+    match guard.as_ref() {                                          // 已有记录
+        Some((pid, guid)) if *pid == service_pid && service_pid != 0 && guid == endpoint_guid => false, // 同一服务实例且同端点已激活
+        _ => true,                                                  // 首次或服务已重启：需重载
+    }                                                               // 匹配结束
+}                                                                   // 判断函数结束
+
+/// 记录本次 DTS 服务实例已完成 APO 链重载。                                   // 拖动滑块时直接写控件，不再重复 0→1
+fn mark_apo_activated(service_pid: u32, endpoint_guid: &str) {      // 记录函数
+    let slot = APO_ACTIVATED.get_or_init(|| Mutex::new(None));      // 取激活记录
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner()); // 加锁
+    *guard = Some((service_pid, endpoint_guid.to_string()));        // 写入当前服务实例
+}                                                                   // 记录函数结束
 
 /// 一次完整 NGENUITY 同源音频下发请求。                                        // 由 eq.rs 构造
 #[derive(Clone, Debug)]
@@ -221,6 +265,22 @@ unsafe fn read_control(ce2: &ComPtr, name: &str) -> Option<i32> {  // 读取函�
     Some(value)                                                    // 返回当前值
 }                                                                  // read_control 结束
 
+/// 按 NGENUITY「Turn APO On」同源时序执行一次 APOEnable 0→1 重载。              // 开机后控件已是 1，需先归零再置一才会触发服务装载 APO 链
+/// 实测：0→1 之间需约 300ms、置 1 后需约 600ms 才能完成音频引擎挂链；           // 短节拍（60/120ms）不会激活
+unsafe fn activate_apo(endpoint: &ComPtr) -> bool {                      // 激活函数
+    let get_mode: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+        endpoint.call(9);                                               // get_OpMode（当前活动模式）
+    let mut mode = ComPtr(std::ptr::null_mut());                        // 当前活动模式
+    if get_mode(endpoint.0, &mut mode.0) < 0 || mode.0.is_null() { return false; } // 读取失败
+    let set_apo: unsafe extern "system" fn(*mut c_void, i32) -> i32 = mode.call(7); // APOEnable setter
+    // 无论当前值是否为 0 都走完整 0→1 节拍：仅把 0 置 1 不会通知音频引擎挂链
+    let _ = set_apo(mode.0, 0);                                         // 先关闭当前模式 APO
+    thread::sleep(Duration::from_millis(300));                          // 等待 DTS 服务卸载旧 APO 实例
+    let _ = set_apo(mode.0, 1);                                         // 再打开：触发服务装载 EFX 链
+    thread::sleep(Duration::from_millis(600));                          // 等待音频引擎完成挂链
+    true                                                                // 返回成功
+}                                                                       // activate_apo 结束
+
 /// 按 NGENUITY 真实节拍逐个写控件：每项都重取 OpMode 与控件枚举器，并即时回读校验。 // 杜绝 DTS 服务异步回写把新预设冲掉
 unsafe fn write_mode(endpoint: &ComPtr, controls: &[(String, i32)]) -> Result<(), String> { // 写入函数
     let mut last_err = String::new();                              // 记录最后一个真正写入失败项
@@ -338,7 +398,7 @@ unsafe fn apply_in_session(endpoint: &ComPtr, spec: &AudioApplySpec) -> Result<C
 
         let mut report = ComApplyReport::default();                // 统计结果
         // NGENUITY SetCurrentOperationMode 先于 SetSFXGEQEnabled/SetSFXGEQBands：先激活目标 OpMode，
-        // 再写控件；否则末尾切换模式会让 APO 重载旧控件值，把刚下发的 EQ 冲掉
+        // 随后必须在该模式上做 APOEnable 0→1 重载，最后才写控件；顺序颠倒会破坏音频引擎挂链
         let target_suffix = if spec.dts_enabled { "APO4-Game2" } else { "APO4-Game1" }; // 目标模式
         if let Some((_, active)) = modes.iter().find(|(n, _)| n.contains(target_suffix)) { // 查找目标模式
             unsafe {                                               // COM vtable 调用
@@ -359,6 +419,18 @@ unsafe fn apply_in_session(endpoint: &ComPtr, spec: &AudioApplySpec) -> Result<C
                 if hr < 0 { report.errors.push(format!("set_OpMode({target_suffix}) 失败: {hr:#x}")); }
                 thread::sleep(Duration::from_millis(10));          // NGENUITY Sleep(10)
             }                                                      // unsafe 结束
+        }                                                          // 判断结束
+        // 冷启动或服务重启后：注册表与 COM 控件即使全是 1，音频引擎 APO 链仍可能处于未挂接状态；
+        // 必须在目标模式上执行一次 APOEnable 0→1 重载（300ms off + 600ms on），此后写控件才真正进入音频流
+        let service_pid = dts_service_pid();                       // 当前 DTS 服务进程 PID
+        if (spec.eq_enabled || spec.dts_enabled)                   // 有音频处理需求才激活 APO 链
+            && apo_needs_reload(service_pid, &spec.endpoint_guid) { // 同一服务实例只重载一次，拖滑块无额外延迟
+            if !activate_apo(endpoint) {                           // 在目标模式执行 0→1 重载
+                report.errors.push("APOEnable 0→1 重载未取得活动 OpMode".into()); // 记录诊断
+            } else {                                               // 重载成功
+                mark_apo_activated(service_pid, &spec.endpoint_guid); // 记录当前服务实例已激活
+                log::info!("DTS APO 链已激活（服务 PID {service_pid}）"); // 便于排障
+            }                                                      // 判断结束
         }                                                          // 判断结束
 
         // NGENUITY SetCurrentOperationModeControl 只对当前激活模式写控件；
@@ -389,15 +461,8 @@ unsafe fn apply_in_session(endpoint: &ComPtr, spec: &AudioApplySpec) -> Result<C
             }                                                      // 失败分支结束
         }                                                          // 判断结束
 
-        // NGENUITY SetSFXGEQEnabled / SetAPOEnabled：EQ 与空间音效均关时关闭模式级 APOEnable
-        if !spec.eq_enabled && !spec.dts_enabled {                 // 全部关闭
-            if let Some((_, active)) = modes.iter().find(|(n, _)| n.contains(target_suffix)) {
-                unsafe {                                           // COM vtable 调用
-                    let f: unsafe extern "system" fn(*mut c_void, i32) -> i32 = active.call(7); // APOEnable setter
-                    let _ = f(active.0, 0);                        // 关闭 APO（与 NGENUITY 一致）
-                }                                                  // unsafe 结束
-            }                                                      // 判断结束
-        }                                                          // 判断结束
+        // 全部关闭时仅把 GEQ/TBHDX 控件归零并保持 APOEnable=1：
+        // 避免在关闭→重新开启时反复卸载/挂载 APO 链导致下一次 EQ/DTS 未生效
         Ok(report)                                                 // 返回统计
     })();                                                          // 执行结束
     result                                                         // 返回结果

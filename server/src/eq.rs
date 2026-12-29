@@ -42,6 +42,7 @@ static RETRY_ACTIVE: AtomicBool = AtomicBool::new(false);           // 后台补
 static INTENT: Mutex<Option<(std::time::Instant, dts_com::AudioApplySpec)>> = Mutex::new(None); // 用户意图
 static INTENT_GEN: AtomicU64 = AtomicU64::new(0);                   // 意图代次：防止看门狗拿旧意图覆盖新操作
 static DRIFT_RECOVERING: AtomicBool = AtomicBool::new(false);       // 防止 GET 与后台看门狗并发恢复
+static APPLY_BUSY: AtomicBool = AtomicBool::new(false);             // 阻止看门狗在 apply() 写注册表/COM 的中途误判漂移
 
 /// DTS 参数块中的单条「名称=值」记录。                                     // 真机所有条目均为 kind=6（ASCII 字符串）
 #[derive(Clone, Debug, PartialEq)]
@@ -417,6 +418,14 @@ fn matches_state(curr: &DtsState, spec: &dts_com::AudioApplySpec) -> bool { // �
 
 /// 将补丁写入全部 DTS 运行模式注册表，再按 NGENUITY 时序经官方 COM 激活并下发。   // 注册表持久化 + COM 实时通知 + 回写兜底
 pub fn apply(patch: &DtsPatch) -> Result<DtsState, String> {        // 写入函数
+    // 写入期间屏蔽漂移守卫，防止它在注册表刚改、COM 尚未下发完的窗口用旧意图把新设置拽回
+    for _ in 0..100 {                                                // 最多等待其他 apply 完成 2 秒
+        if !APPLY_BUSY.swap(true, Ordering::AcqRel) { break; }       // 取得占用标记
+        thread::sleep(Duration::from_millis(20));                    // 等待在途下发结束
+    }                                                                // 等待结束
+    struct BusyGuard;                                                // RAII：任何返回路径都释放占用标记
+    impl Drop for BusyGuard { fn drop(&mut self) { APPLY_BUSY.store(false, Ordering::Release); } } // 释放
+    let _busy = BusyGuard;                                           // 持有至函数结束
     let (path, guid) = locate_apo_key().ok_or_else(|| "未检测到 HyperX Cloud Alpha Wireless 的 DTS APO 驱动，请先在 NGENUITY 中安装 DTS 音频驱动".to_string())?; // 定位
     let k = open_key(&path, KEY_READ.0 | KEY_SET_VALUE.0).ok_or_else(|| "DTS APO 键无写权限，请点击「授权音频控制」完成一次管理员授权".to_string())?; // 打开可写键
     let result = (|| -> Result<dts_com::AudioApplySpec, String> {   // 作用域用于确保关闭键；返回完整下发请求
@@ -433,6 +442,8 @@ pub fn apply(patch: &DtsPatch) -> Result<DtsState, String> {        // 写入函
             gains_db: gains_db.clone(),                             // 10 段 dB
             dts_enabled,                                            // DTS 空间音效
         };                                                          // 请求结束
+        // 在写任何真源之前先把本次目标登记为意图，避免看门狗读到中间态时按上一条旧意图恢复
+        seed_last_applied(eq_enabled, gains_db.clone(), dts_enabled, guid.clone()); // 先登记意图
         persist_audio_registry(k, eq_enabled, &gains_db, dts_enabled)?; // 注册表先行持久化全部 7 模式
         Ok(spec)                                                    // 返回待 COM 下发请求
     })();                                                           // 执行结束
@@ -475,6 +486,7 @@ fn ensure_applied_inner() -> Result<(), String> {                   // 内部函
         guard.as_ref().map(|(t, s)| (t.elapsed(), s.clone()))       // 克隆快照与经过时长
     };                                                              // 释放锁
     let Some((elapsed, spec)) = snapshot else { return Ok(()); };   // 尚无下发记录
+    if APPLY_BUSY.load(Ordering::Acquire) { return Ok(()); }        // 有下发正在进行，跳过本轮检查
     if elapsed < Duration::from_secs(2) { return Ok(()); }          // 避免与刚完成的下发重复竞争
     let gen = INTENT_GEN.load(Ordering::Acquire);                   // 记录当前意图代次
     let curr = read_state();                                        // 读取当前真源
