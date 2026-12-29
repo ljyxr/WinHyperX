@@ -695,4 +695,5 @@ input[type="range"] { width: 100%; accent-color: var(--green); }                
 .batt-alert-head strong { font-size: 18px; color: var(--green); font-variant-numeric: tabular-nums; }
 .batt-alert-slider { width: 100%; accent-color: var(--green); margin: 12px 0 4px; }
 .batt-alert-scale { display: flex; justify-content: space-between; font-size: 10px; color: var(--muted); }
+.driver-missing { border: 1px solid #55212d; border-radius: 7px; padding: 12px 14px; background: rgba(226,24,54,.06); }
 

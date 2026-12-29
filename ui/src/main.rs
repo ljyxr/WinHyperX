@@ -448,11 +448,28 @@ fn App() -> impl IntoView {                                         // 组件函
                                         });                         // 任务结束
                                     }>"授权音频控制（仅一次）"</button> // 按钮结束
                                 </Show>                             // 条件结束
-                                <Show when=move || !standalone fallback=|| ()> // 仅驱动可用时展示真正生效的 EQ 控件
+                                <Show when=move || !standalone fallback=move || { // 驱动缺失时提供一键安装入口
+                                    let n = notify;                 // 复制提示回调
+                                    view! {                         // 缺失提示视图
+                                        <div class="driver-missing"> // 提示容器
+                                            <div style="font-size:13px; font-weight:600;">"未检测到 EQ / DTS APO4 驱动"</div> // 标题
+                                            <div class="sub" style="margin:6px 0 10px;">"首次启动会自动安装内嵌的官方驱动；若 UAC 被取消或安装中断，可点击下方按钮重试。"</div> // 说明
+                                            <button class="btn primary" on:click=move |_| { // 安装按钮
+                                                let n = n;          // 复制回调
+                                                spawn_local(async move { // 异步请求
+                                                    match api_call::<Empty>("api/driver/install", "POST", None).await { // 触发安装
+                                                        Ok(_) => n("官方 DTS APO4 驱动已就绪，EQ / DTS 即将生效".into()), // 成功
+                                                        Err(err) => n(format!("驱动安装未完成：{err}")), // 失败
+                                                    }               // 匹配结束
+                                                });                 // 任务结束
+                                            }>"自动安装 EQ / DTS 驱动"</button> // 按钮结束
+                                        </div>                      // 容器结束
+                                    }                               // 视图结束
+                                }> // 仅驱动可用时展示真正生效的 EQ 控件
                                     <div class="row" style="align-items:center; justify-content:space-between; margin:12px 0 10px;"> // DTS 开关行
                                         <div>                       // 文案块
                                             <div style="font-size:13px; font-weight:600;">"DTS Headphone:X 空间音效"</div> // 标题
-                                            <div class="sub">"与 NGENUITY 共用同一驱动，实时生效"</div> // 说明
+                                            <div class="sub">"内嵌 HyperX 官方 DTS APO4 驱动，实时生效，无需另装 NGENUITY"</div> // 说明
                                         </div>                      // 文案结束
                                         <button class="switch" class:on=move || dts_enabled.get() on:click=move |_| { // 开关
                                             let next = !dts_enabled.get(); // 取反
@@ -559,7 +576,7 @@ fn App() -> impl IntoView {                                         // 组件函
                     <Card title="关于与诊断" hint="System">           // 诊断卡片
                         <div class="sub">"协议：HyperX 0xFF43/0x0202 · Report ID 0x21 · 31B Interrupt"</div> // 协议摘要
                         <div class="sub" style="margin-top:6px;">"接收器：USB 03F0:098D（Cloud Alpha Wireless，不含 Alpha 2）"</div> // 硬件摘要
-                        <div class="sub" style="margin-top:6px;">"配置：%APPDATA%\\HyperXAlpha\\config.json · EQ/DTS 存于 NGENUITY DTS APO4，无驱动时自动降级并禁用 EQ"</div> // 配置路径
+                        <div class="sub" style="margin-top:6px;">"配置：%APPDATA%\\HyperXAlpha\\config.json · EQ/DTS 由内嵌官方 DTS APO4 驱动实时生效，缺失时首次启动自动安装"</div> // 配置路径
                         <div class="sub" style="margin-top:6px;">"开机启动统一由 WinHub 管理，本程序不写入 HKCU Run 自启项"</div> // 自启说明
                         <div class="sub" style="margin-top:6px;">"日志：%APPDATA%\\HyperXAlpha\\winhyperx.log"</div> // 日志路径
                     </Card>                                         // 诊断卡片结束

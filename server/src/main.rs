@@ -6,6 +6,7 @@ mod desktop;                                                        // 原生窗
 mod embedded;                                                       // 编译期内嵌静态资源服务
 mod dts_com;                                                        // DTS APO4 官方 COM 实时控制通道
 mod eq;                                                             // DTS APO4 注册表真源读取与状态
+mod driver;                                                         // 首次启动自动检测与安装官方 DTS APO4 驱动
 mod tray;                                                           // 托盘图标、菜单与 Toast
 
 use axum::{                                                         // Axum HTTP 框架
@@ -49,6 +50,12 @@ struct Args {                                                       // 参数结
     /// 强制跳过 DTS APO4（仅诊断用；正常启动自动检测，无驱动自动降级）     // 不写入配置、UI 不提供开关
     #[arg(long, alias = "no-dts", hide = true)]
     standalone: bool,                                               // 诊断用强制降级开关
+    /// 提权子命令：静默安装内嵌的官方 DTS APO4 驱动                      // 由 elevate_install 启动
+    #[arg(long, hide = true)]
+    install_dts_driver: bool,                                       // 驱动安装子命令
+    /// 强制重装 DTS APO4 驱动（诊断/修复用）                             // 幂等执行 pnputil -a -i
+    #[arg(long, hide = true)]
+    reinstall_dts_driver: bool,                                     // 驱动重装开关
 }                                                                   // 结构体结束
 
 /// 控制器枚举：统一真机与模拟两种实现。                                   // 与 WinRazer 的 Controller 枚举同构
@@ -158,6 +165,13 @@ pub fn build_status(state: &AppState) -> StatusDto {                 // 构建�
 fn main() {                                                         // 入口
     let args = Args::parse();                                       // 解析参数
     init_logger();                                                  // 初始化极简文件日志
+    if args.install_dts_driver || args.reinstall_dts_driver {       // 驱动安装的提权/强制子命令
+        match driver::ensure_installed(true) {                      // 释放内嵌官方驱动并以 pnputil 安装
+            Ok(msg) => log::info!("DTS 驱动安装成功: {msg}"),        // 成功
+            Err(e) => log::warn!("DTS 驱动安装失败: {e}"),           // 失败
+        }                                                           // 匹配结束
+        return;                                                     // 子命令执行完即退出，不启动服务
+    }                                                               // 判断结束
     if args.grant_dts_acl {                                         // 提权授权的静默子命令
         match eq::grant_access() {                                  // 提权子进程补充 ACL（已有权限则幂等返回）
             Ok(()) => log::info!("DTS APO write access granted"),   // 成功
@@ -222,6 +236,7 @@ fn main() {                                                         // 入口
         log::info!("Audio backend: standalone (NGENUITY/DTS APO4 not used)"); // 记录模式
         eq::DtsState::default()                                     // 空 DTS 状态
     } else {
+        driver::auto_install_on_startup(!args.simulate);             // 首次启用自动检查 EQ/DTS 驱动，缺失即静默安装官方 DTS APO4
         eq::migrate_legacy_gains();                                 // 启动时把旧 1 dB 刻度一次性迁移为 DTS 真实的 0.1 dB
         let probe = eq::read_state();                               // 先探测 APO 是否可用与当前 DTS 模式
         let (want_eq, want_gains, want_dts, has_intent) = {         // 取出用户上次在 WinHyperX 中的设定
@@ -337,6 +352,8 @@ fn build_router(state: Arc<AppState>) -> Router {                    // 路由�
         .route("/api/eq/preset/save", put(api_save_preset))         // 保存当前曲线到指定预置
         .route("/api/eq/preset/reset", post(api_reset_preset))      // 恢复指定预置出厂设定
         .route("/api/eq/configure", post(api_configure_eq))         // 首次提权配置 APO
+        .route("/api/driver/status", get(api_driver_status))        // 查询 DTS 驱动是否就绪
+        .route("/api/driver/install", post(api_driver_install))     // 手动重试安装官方 DTS APO4 驱动
         .route("/api/refresh", post(api_refresh))                   // 立即刷新状态
         .route("/api/sim/battery", post(api_sim_battery))           // 模拟电量（仅模拟模式）
         .fallback(embedded::serve_asset)                            // 其余路径走内嵌静态资源
@@ -577,6 +594,27 @@ async fn api_configure_eq(State(state): State<Arc<AppState>>) -> Json<ApiResult<
         }                                                           // 授权失败分支结束
     }                                                               // 判断结束
 }                                                                   // api_configure_eq 结束
+
+/// GET /api/driver/status                                            // 查询官方 DTS APO4 驱动是否就绪
+async fn api_driver_status() -> Json<serde_json::Value> {           // 处理器
+    Json(serde_json::json!({ "installed": driver::driver_ready() })) // 返回布尔状态
+}                                                                   // api_driver_status 结束
+
+/// POST /api/driver/install                                          // 手动重试安装驱动（首次启动失败时的兜底入口）
+async fn api_driver_install(                                        // 处理器
+    State(state): State<Arc<AppState>>,                             // 共享状态
+) -> Json<ApiResult<Empty>> {                                       // 统一响应
+    if state.standalone_cli {                                       // 诊断模式拒绝
+        return Json(ApiResult::err("当前处于独立诊断模式，未启用 DTS 驱动")); // 返回提示
+    }                                                               // 判断结束
+    let result = tokio::task::spawn_blocking(|| driver::ensure_installed(false)) // 阻塞安装放入专用线程池
+        .await                                                      // 等待完成
+        .map_err(|e| e.to_string()).and_then(|r| r);                // 合并 JoinError 与安装错误
+    match result {                                                  // 结果处理
+        Ok(_msg) => Json(ApiResult::ok(Empty {})),                  // 安装完成或本就已就绪
+        Err(e) => { log::warn!("手动安装 DTS 驱动失败: {e}"); Json(ApiResult::err(e)) } // 返回失败原因
+    }                                                               // 匹配结束
+}                                                                   // api_driver_install 结束
 
 /// POST /api/refresh                                                 // 立即刷新耳机状态
 async fn api_refresh(State(state): State<Arc<AppState>>) -> Json<ApiResult<StatusDto>> { // 处理器

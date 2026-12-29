@@ -1,6 +1,6 @@
 # WinHyperX — HyperX Cloud Alpha Wireless Windows 11 管理控制台
 
-仿 WinRazer / 雷云 4 风格开发的 **单文件原生桌面应用**，采用 HyperX 红主题，418px 固定宽度深色卡片 UI，无任何常驻 Chromium 或外部运行时依赖。支持真机 HID 读写、**不依赖 NGENUITY 驱动的独立运行模式**、检测到 NGENUITY DTS APO4 时的 **DTS Headphone:X 空间音效开关 + 10 段均衡器**、任务栏托盘与 Windows 11 低电量 Toast 提醒。开机启动统一由 WinHub 管理，本程序不再写入 HKCU Run 自启项。
+仿 WinRazer / 雷云 4 风格开发的 **单文件原生桌面应用**，采用 HyperX 红主题，418px 固定宽度深色卡片 UI，无任何常驻 Chromium 或外部运行时依赖。支持真机 HID 读写、**首次启动自动检测并安装内嵌的 HyperX 官方 DTS APO4 驱动（无需先装 NGENUITY）**、**DTS Headphone:X 空间音效开关 + 10 段均衡器**、任务栏托盘与 Windows 11 低电量 Toast 提醒。开机启动统一由 WinHub 管理，本程序不再写入 HKCU Run 自启项。
 
 ![WinHyperX 运行原理图](docs/architecture.svg)
 
@@ -50,7 +50,7 @@ Axum server ──► HyperXController ──► RealTransport ──► hid.dll
 
 - `hyperx-core/` — 协议常量、SetupAPI + hid.dll 传输、超时保护、模拟传输、控制器与配置持久化；`cargo run -p hyperx-core -- enumerate|diag|verify|sidetone|poll` 可做真机诊断。
 - `api-types/` — 前后端共享 serde DTO。
-- `server/` — Axum REST、编译期内嵌 `ui/dist`、原生窗口、托盘/Toast、DTS APO4 直连（EQ 与 DTS Headphone:X）；`build.rs` 写入 HyperX ICO 并显式链接 `resource.o`。
+- `server/` — Axum REST、编译期内嵌 `ui/dist`、原生窗口、托盘/Toast、DTS APO4 直连（EQ 与 DTS Headphone:X）、`driver.rs` 首次启动自动安装官方驱动；`build.rs` 写入 HyperX ICO 并显式链接 `resource.o`。
 - `ui/` — Leptos 400px 深色红色主题前端与官方透明耳机图、电量 SVG；`ui/dist` 为 trunk 构建产物。
 - `docs/official/` — 从 HyperX 官网提取的产品主图与官方 SVG 标志。
 - `dist-single/WinHyperX.exe` — 最终单文件应用（UPX `-9 --compress-resources=0`，约 1.2 MB，保留 ICO）。
@@ -84,15 +84,21 @@ WinHyperX.exe --no-tray            # 不建托盘（REST 调试）
 WinHyperX.exe --port 8742          # 自定义本地端口
 WinHyperX.exe --grant-dts-acl      # 提权子命令：为当前用户补充 DTS APO 键写权限
 WinHyperX.exe --standalone         # 诊断用：强制跳过 DTS APO4（等价 --no-dts，不写入配置）
+WinHyperX.exe --reinstall-dts-driver # 强制重装内嵌官方 DTS APO4 驱动（诊断/修复用）
 ```
 
-## 独立模式（不依赖 NGENUITY 驱动）
+## 首次启动自动安装 EQ / DTS 驱动
 
-未安装 NGENUITY / DTS APO4 时自动降级为 HID 独立运行（无需任何手动开关；诊断可用隐藏参数 `--standalone` 强制跳过 APO）。降级时：
+单 EXE 内嵌 HyperX 官方 NGENUITY 包中的已签名 DTS APO4 驱动（`driver/audio_dts.tar.gz`，3 组 INF/CAT + DLL + `DtsHPXV2Apo4Service` + 各型号 OEM 配置，共 53 个文件）。首次启动时自动检测：
 
-- 所有标准 HID 功能完全可用：连接/电量/充电、自动关机定时器、侧音、语音提示、低电量 Toast 与托盘，无需任何 NGENUITY 驱动、无需管理员权限；
+1. 若系统目录 `C:\Windows\System32\DTS\HP\APO4x` 与耳机端点注册表 `HKLM\SOFTWARE\DTS\APO\{GUID}` 均已就绪 → 零开销直接继续，不弹任何窗口；
+2. 若缺失 → 将内嵌驱动释放到 `%LOCALAPPDATA%\HyperXAlpha\driver\AudioDTS`，请求一次管理员授权（仅系统 UAC，无 cmd 黑框），按 NGENUITY 同源顺序执行 `pnputil -a <inf> -i`（ext → service → apo4x）、通过 SCM 启动服务并 `pnputil /scan-devices` 触发端点重新枚举，随后自动恢复用户 EQ/DTS 设定；
+3. 若 UAC 被取消或安装失败 → 软件照常以 HID 独立模式启动，均衡器页提供「自动安装 EQ / DTS 驱动」一键重试入口（`POST /api/driver/install`），可随时补装，无需重装 NGENUITY。
+
+诊断模式 `--standalone` 可强制跳过 APO。降级时：
+
+- 所有标准 HID 功能完全可用：连接/电量/充电、自动关机定时器、侧音、语音提示、低电量 Toast 与托盘，无需管理员权限；
 - 均衡器与 DTS Headphone:X 控件明确禁用并提示「未检测到 DTS APO4」，不再提供只存本地、不作用于音频的假 EQ 开关；
-- 检测到 DTS APO4 时自动直连真源，10 段 EQ 与空间音效即时生效并与 NGENUITY 双向同步；
 - 启动时仅幂等删除旧版 `HKCU\...\Run\WinHyperX` 自启项，开机启动统一由 WinHub 管理。
 
 点窗口 `X` 隐藏到托盘并释放 WebView2；托盘双击或右键「主界面」恢复窗口；右键「退出」结束进程。端口默认 `8741`，仅绑定 `127.0.0.1`；重复启动会唤醒已有窗口。
@@ -129,6 +135,8 @@ NGENUITY 的 10 段 EQ 与 DTS Headphone:X 空间音效均由 `DtsHPXV2Apo4Servi
 | PUT | `/api/eq/preset/save` | `{name, gains_db}` 把当前曲线保存到指定预置并同步 DTS APO，持久化到 `config.json` |
 | POST | `/api/eq/preset/reset` | `{name}` 删除该预置的用户覆盖、恢复出厂初始设定；当前生效时同步 DTS APO |
 | POST | `/api/eq/configure` | 检查并补充 DTS APO 键写权限（权限不足时请求 UAC 一次；独立模式拒绝） |
+| GET | `/api/driver/status` | 返回 `{"installed": bool}`，检测官方 DTS APO4 驱动是否就绪 |
+| POST | `/api/driver/install` | 手动触发首次自动安装流程（释放内嵌驱动 + 一次提权安装 + 端点重枚举） |
 | POST | `/api/refresh` | 立即刷新耳机状态 |
 | POST | `/api/sim/battery` | 仅模拟模式：设置 `{battery_raw, charging, connected}` 用于验证低电量提醒 |
 
